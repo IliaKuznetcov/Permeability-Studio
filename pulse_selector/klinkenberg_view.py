@@ -73,7 +73,9 @@ class KlinkenbergDialog(QDialog):
                         reason='Tail R² < 0.98: review and refit'
                     else:
                         eligible=True
-                        reason=f"{len(entry['result'].get('warnings',[]))} fit warnings — review original fit"
+                        stress=(f"; net stress {s.pretest_net_stress_pa/6894.757293168:.4g} psi"
+                                if s.pretest_net_stress_pa else '; net stress unspecified')
+                        reason=f"{s.experiment_mode}{stress}; {len(entry['result'].get('warnings',[]))} fit warnings"
                 except (ValueError,KeyError,TypeError):reason='Unsupported saved fit'
             row=self.table.rowCount();self.table.insertRow(row)
             check=QTableWidgetItem();check.setFlags(Qt.ItemFlag.ItemIsUserCheckable|Qt.ItemFlag.ItemIsEnabled if eligible else Qt.ItemFlag.NoItemFlags)
@@ -208,3 +210,4 @@ class KlinkenbergDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self,'Could not export regression',str(exc));return
         self.status.setText(f'Exported {path}')
+

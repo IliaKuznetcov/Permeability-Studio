@@ -16,13 +16,14 @@ ATOL_PA=.01
 
 def run_adaptive_fdm(*,V_up,V_down,L,D,porosity,k,mu,b,P_up_initial,
                      P_down_initial,N=40,t_end=5000.,max_evaluations=250000,
-                     check_cancel=None,rtol=RTOL,atol_pa=ATOL_PA):
+                     check_cancel=None,rtol=RTOL,atol_pa=ATOL_PA,P_core_initial=None):
     """Return reservoir histories and a dense evaluator at arbitrary sample times.
 
     max_evaluations bounds RHS calls, rather than explicit Euler steps. Accuracy
     is controlled by rtol/atol, not the reference solver's safety factor.
     """
-    scalars=[V_up,V_down,L,D,porosity,mu,P_up_initial,P_down_initial,t_end,rtol,atol_pa]
+    if P_core_initial is None:P_core_initial=P_down_initial
+    scalars=[V_up,V_down,L,D,porosity,mu,P_up_initial,P_down_initial,P_core_initial,t_end,rtol,atol_pa]
     if not np.isfinite(scalars).all() or min(scalars)<=0 or not 0<porosity<1:
         raise ValueError('Adaptive FDM requires finite positive physical inputs and tolerances.')
     if not np.isfinite([k,b]).all() or min(k,b)<0 or int(N)!=N or N<4 or max_evaluations<1:
@@ -34,9 +35,10 @@ def run_adaptive_fdm(*,V_up,V_down,L,D,porosity,k,mu,b,P_up_initial,
     weights=np.full(N+1,pore_cell)
     weights[0]=V_up+pore_cell/2
     weights[-1]=V_down+pore_cell/2
-    scale=max(P_up_initial,P_down_initial)+b
-    initial=np.full(N+1,(P_down_initial+b)/scale)
+    scale=max(P_up_initial,P_down_initial,P_core_initial)+b
+    initial=np.full(N+1,(P_core_initial+b)/scale)
     initial[0]=(P_up_initial+b)/scale
+    initial[-1]=(P_down_initial+b)/scale
     c=k*scale/(2*porosity*mu*dx**2)
     cu=k*area*scale/(2*mu*dx*weights[0])
     cd=k*area*scale/(2*mu*dx*weights[-1])
@@ -94,3 +96,4 @@ def run_adaptive_fdm(*,V_up,V_down,L,D,porosity,k,mu,b,P_up_initial,
         inventory_error=error,max_inventory_error=float(np.max(abs(error))),
         evaluate=evaluate,nfev=solution.nfev,njev=solution.njev,nlu=solution.nlu,
         engine_version=ENGINE_VERSION,rtol=rtol,atol_pa=atol_pa)
+
