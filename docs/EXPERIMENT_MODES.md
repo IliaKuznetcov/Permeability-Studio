@@ -1,0 +1,144 @@
+# Experiment modes and cross-validation
+
+Use the same Sample ID for all tests on a plug. Select the experiment
+topology in the Permeability analysis dialog for each captured record.
+The historical closed-system FDM and late-time analysis are unchanged.
+
+## Closed pulse decay (vacuum or non-vacuum)
+
+With both tanks isolated from gas supply and exhaust after opening the
+pulse valve, the core starts at the downstream plateau pressure. Use the
+existing calibration, initial upstream arrangement (Combined storage or
+Isolated tank), Dicker–Smits tail estimate, closed Boyle porosity, and FDM.
+An initially evacuated downstream tank is only one possible initial condition.
+
+## Pre-pressurized downstream pulse (sealed downstream tank)
+
+1. Pressurize the core and both tanks with N2 and allow pressure to equalize.
+   Record the nominal pre-test net stress.
+2. Isolate the downstream tank VD from the core. Vent VD to atmosphere,
+   leaving the core, connected upstream storage VU+DU and downstream-side
+   dead volume DD (on the core side of the valve) at the high pressure.
+3. **Close the downstream vent**, isolate the gas supply, then open the
+   core-to-downstream tank valve. This establishes valve t=0.
+4. Capture the high upstream and low vented downstream plateaus immediately
+   before reconnection and the final equalized plateaus after the pulse.
+   Select Pre-pressurized downstream pulse and enter calibrated DD along
+   with the two total connected volumes.
+
+The core initially has approximately uniform high upstream pressure.
+The valve reconnects low-pressure VD to high-pressure DD. Rapid isothermal
+mixing gives Pmix=(VD Pvent+DD Phigh)/(VD+DD). The BDF spatial discretization
+also includes the small core boundary half cell in this mixing step, which
+preserves the complete initial gas inventory exactly. The solver then
+predicts **both** tank pressures; no pressure trace is prescribed.
+
+Closed-inventory equilibrium is
+`Pf = [(VU+DU+DD+Vp)Phigh + VD Pvent]/(VU+DU+DD+VD+Vp)`.
+Here Vp is connected core pore volume. The reversed gas-balance porosity
+uses the same initial inventories; it allows a core gas-density decrease.
+Late-time Dicker–Smits eigenvalue analysis is unchanged because both tanks
+are sealed. Use only the small-differential late-time interval.
+
+## Atmospheric fall-off (measured outlet)
+
+1. Select stabilized pre-drainage upstream pressure and temperature windows.
+   The core and connected upstream volume must be initially gas-equilibrated.
+2. Isolate the gas supply; use the opening of the core-to-downstream valve
+   (with downstream exhaust open) as t=0. Keep the full pressure history,
+   including initial outlet disturbances, in the capture.
+3. Use Atmospheric fall-off and measured connected upstream volume VU+DU.
+   The outlet pressure is imposed from its measured absolute-pressure trace,
+   even if it is close to atmospheric pressure throughout.
+4. Fit upstream pressure only. The downstream volume is not used by this
+   boundary condition.
+
+The downstream pressure transducer must represent outlet face pressure.
+An outlet restriction, valve loss, or pressure gradient between sensor
+and core face can bias the inferred permeability. The real outlet need
+not equal standard sea-level atmospheric pressure; use the recorded
+absolute pressure and measured local barometric pressure for gauge data.
+
+## Temperature and physical model
+
+Atmospheric fall-off uses an implicit BDF finite-volume solver. Each
+of N core cells carries the full cell pore volume; the dynamic tank is a
+separate rigid storage volume. The imposed boundary is one end of the core.
+The gas is ideal with constant viscosity and Klinkenberg coefficient b:
+
+```
+n R = V P / T
+Ndot R = -k A/(2 mu T_core) * d[(P+b)^2]/dx
+```
+
+The fixed-slip pressure-potential law is used along the core; the signed
+integrated boundary flux and remaining inventory are checked for numerical
+gas conservation. Time-scaling
+the closed solution is not valid for a time-varying boundary forcing.
+
+The thermal options are:
+
+- **Isothermal:** same fixed gas temperature throughout; its actual value
+  cancels from the pressure equations.
+- **Recorded tanks; constant core T:** assign upstream and downstream
+  temperature channels and enter a representative constant core temperature.
+  The dynamic tank uses its time-varying measured temperature in nR=VP/T.
+- **Recorded tanks and core/proxy T:** additionally select a core
+  temperature channel (or an explicitly justified proxy). Core temperature
+  is assumed uniform in space but may vary in time.
+
+The open downstream tank temperature does not enter storage because pressure
+is prescribed there. The two tank temperature histories are validated
+when correction is enabled. A tank temperature does not automatically
+equal the core temperature; choose a proxy only if experimentally justified.
+The model does not solve the thermal energy balance, real-gas viscosity
+changes, adsorption, inertia, or stress-dependent permeability. Use the
+recorded temperature histories as diagnostic evidence even when choosing
+the isothermal model. Missing or nonphysical pressure/temperature readings
+in a prescribed boundary are rejected, not clipped.
+
+## Cross-validation and limitations
+
+Use independently measured gas-accessible porosity for the atmospheric
+fall-off (and preferably consistently across all modes). Closed Boyle porosity
+and the closed Dicker–Smits tail calculation are disabled for fall-off, since
+the tracked gas inventory exchanges mass at the measured boundary.
+
+Fit k with a common fixed b (e.g. the independently estimated Klinkenberg
+coefficient from comparable closed pulses), and use **Compare tests…** for
+the same Sample ID. It displays the saved valid FDM estimates, porosity,
+slip, nominal pre-test net stress, and channel-specific RMSE. An imposed
+channel is explicitly labeled, not assigned a misleading zero residual.
+The optional pre-test net stress is metadata; it does not modify k.
+
+For comparable intrinsic k, use the same calibrated geometry, gas
+viscosity, porosity and slip; compare similar effective stress and
+temperature. Nominal pre-test net stress is not constant during a pulse
+or fall-off if confining pressure stays fixed. Separate stress groups
+before fitting Klinkenberg regressions. At fixed b, k is conditional on
+that value; agreement across modes is a consistency check, not a
+certification of reference permeability.
+
+Check grid convergence (e.g. 40, 80 and 160 cells), valve timing,
+transducer offsets and fit-window sensitivity. A complete pressure
+boundary and valid absolute pressure are necessary. If first retained
+sample is after t=0, its boundary pressure and temperature are held back
+to t=0: review this approximation. Do not treat injected/vented transients
+as closed systems. If only a closed post-injection transient is used,
+ensure the initial core profile is sufficiently well represented.
+
+## Numerical verification
+
+Run from the repository root:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Tests cover synthetic inverse recovery, signed inventory closure,
+temperature-corrected fall-off, downstream-generated closed pulse and
+reversed gas-balance porosity, grid refinement, a zero-gradient
+limit, independent linearized drainage eigenvalue, legacy closed-pulse
+equivalence and rejection of invalid boundaries/regressions. Validate
+against actual pressure and temperature logs before releasing a reference
+sample or a production executable.

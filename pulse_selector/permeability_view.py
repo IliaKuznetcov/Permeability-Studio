@@ -20,6 +20,8 @@ from .pressure_display import pressure_text
 from .permeability import (
     AnalysisSettings, MICRODARCY_M2, extract_trace, late_time, history_match,
     analysis_fingerprint, _finite_list,
+    CLOSED_PULSE, PREPRESSURIZED_PULSE,FALLOFF,DRIVEN_MODES,
+    ISOTHERMAL,RECORDED_CONSTANT_CORE,RECORDED_CORE,
 )
 
 
@@ -67,7 +69,7 @@ class PermeabilityDialog(QDialog):
         note = QLabel('Analyze the captured record, including its own recording snapshot. '
                       'Check the pressure channels and enter measured geometry, porosity and connected volumes. '
                       'Negative gauge readings under vacuum are valid; model plots and calculations use absolute pressure. '
-                      'FDM assumes an initially downstream-equilibrated core and constant-temperature ideal gas.')
+                      'Choose the experiment topology; FDM uses constant-temperature ideal gas.')
         note.setWordWrap(True)
         root.addWidget(note)
         setup=QHBoxLayout()
@@ -94,6 +96,12 @@ class PermeabilityDialog(QDialog):
         form = QFormLayout()
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.controls = {}
+        mode=QComboBox()
+        for choice in (CLOSED_PULSE,PREPRESSURIZED_PULSE,FALLOFF):
+            mode.addItem(choice,choice)
+        self.controls['experiment_mode']=mode
+        form.addRow('Experiment mode',mode)
+        mode.setToolTip('Closed: core initially at downstream pressure. Pre-pressurized: core initially at upstream pressure, vented downstream tank is sealed before reconnection. Fall-off: downstream vent remains open.')
         snapshot = self.project.snapshots[pulse.dataset_id]
         pressure_channels = [c for c in snapshot.channels if c.quantity == 'Pressure']
         for name, label, location in [('upstream_key','Upstream pressure','upstream'),
@@ -127,12 +135,13 @@ class PermeabilityDialog(QDialog):
             'delta_floor_pa': (.1, 'Late-time ΔP floor (kPa)', .000001, 1e4, 6),
             'upstream_pressure_correction_pa': (0,'Upstream sensor correction (+kPa)',-1e4,1e4,6),
             'downstream_pressure_correction_pa': (0,'Downstream sensor correction (+kPa)',-1e4,1e4,6),
+            'pretest_net_stress_pa': (0,'Nominal pre-test net stress (kPa; 0=unknown)',0,1e6,5),
         }
         for name, (value, label, low, high, decimals) in defaults.items():
             spin = number(low, high, value, decimals)
             self.controls[name] = spin
-            if name=='upstream_pressure_correction_pa':form.insertRow(2,label,spin)
-            elif name=='downstream_pressure_correction_pa':form.insertRow(3,label,spin)
+            if name=='upstream_pressure_correction_pa':form.insertRow(3,label,spin)
+            elif name=='downstream_pressure_correction_pa':form.insertRow(4,label,spin)
             else:form.addRow(label, spin)
         for name,label,choices in [
             ('initial_upstream_mode','Before valve opening',('Isolated tank','Combined storage')),
@@ -143,13 +152,15 @@ class PermeabilityDialog(QDialog):
                 combo.addItem(choice,choice)
             self.controls[name]=combo
         self.controls['upstream_dead_volume_m3']=number(0,1e7,0,5)
+        self.controls['downstream_dead_volume_m3']=number(0,1e7,0,5)
         self.controls['initial_dead_pressure_pa']=number(.000001,1e6,101.325,6)
         for row,(name,label) in enumerate([
             ('initial_upstream_mode','Before valve opening'),
             ('upstream_dead_volume_m3','Upstream dead volume DU (cm³)'),
             ('dead_pressure_mode','Initial DU pressure source'),
             ('initial_dead_pressure_pa','Entered initial DU pressure (kPa abs)'),
-        ],start=9):
+            ('downstream_dead_volume_m3','Downstream dead volume DD (cm³)'),
+        ],start=10):
             form.insertRow(row,label,self.controls[name])
         self.controls['fdm_backend']=QComboBox()
         for choice in ('Adaptive BDF','Reference explicit'):
@@ -157,11 +168,31 @@ class PermeabilityDialog(QDialog):
         form.insertRow(form.getWidgetPosition(self.controls['cells'])[0],
                        'FDM time integrator',self.controls['fdm_backend'])
         self.controls['fdm_backend'].setToolTip('Adaptive BDF uses implicit adaptive timesteps for the same spatial FDM equations. Reference explicit retains the original verified Euler solver. Compare time/grid convergence before reporting results.')
+        self.controls['thermal_model']=QComboBox()
+        for choice in (ISOTHERMAL,RECORDED_CONSTANT_CORE,RECORDED_CORE):
+            self.controls['thermal_model'].addItem(choice,choice)
+        form.addRow('Pressure-driven thermal model',self.controls['thermal_model'])
+        temperature_channels=[c for c in snapshot.channels if c.quantity=='Temperature']
+        for key,label,location in [
+            ('upstream_temperature_key','Upstream temperature','upstream'),
+            ('downstream_temperature_key','Downstream temperature','downstream'),
+            ('core_temperature_key','Core or explicitly selected proxy T','core')]:
+            combo=QComboBox()
+            combo.addItem('Choose channel…','')
+            for c in temperature_channels:
+                combo.addItem(f'{c.source_column} [{c.unit}] — {c.location}',c.key)
+            candidates=[c.key for c in temperature_channels if c.location.lower()==location]
+            if len(candidates)==1:combo.setCurrentIndex(combo.findData(candidates[0]))
+            self.controls[key]=combo
+            form.addRow(label,combo)
+        self.controls['core_temperature_c']=number(-273.14,500,25,3)
+        form.addRow('Constant core temperature (°C)',self.controls['core_temperature_c'])
+        self.controls['core_temperature_key'].setToolTip('A tank temperature is only a core proxy when physically justified. The selected channel is applied uniformly along the plug.')
         self.budget_label=form.labelForField(self.controls['max_steps'])
         left.addLayout(form)
         self.pressure_labels={name:form.labelForField(self.controls[name]) for name in
             ('slip_pa','sigma_up_pa','sigma_down_pa','delta_floor_pa','initial_dead_pressure_pa',
-             'upstream_pressure_correction_pa','downstream_pressure_correction_pa')}
+             'upstream_pressure_correction_pa','downstream_pressure_correction_pa','pretest_net_stress_pa')}
         self.base_pressure_labels={name:label.text() for name,label in self.pressure_labels.items()}
         for name in ('upstream_pressure_correction_pa','downstream_pressure_correction_pa'):
             self.controls[name].setToolTip('Add only a known sensor calibration/zero correction. Applied to the plateau means and every transient sample; raw recording remains unchanged. Do not fit an offset merely to make absolute pressure positive.')
@@ -201,6 +232,8 @@ class PermeabilityDialog(QDialog):
         self.export_button = QPushButton('Export result…')
         self.klinkenberg_button = QPushButton('Klinkenberg…')
         self.klinkenberg_button.setToolTip('Estimate intrinsic permeability and slip from saved late-time fits for the same sample.')
+        self.compare_button = QPushButton('Compare tests…')
+        self.compare_button.clicked.connect(self.compare_tests)
         self.cancel_button = QPushButton('Cancel calculation')
         self.cancel_button.setEnabled(False)
         self.late_button.clicked.connect(lambda: self.start('late'))
@@ -209,7 +242,7 @@ class PermeabilityDialog(QDialog):
         self.klinkenberg_button.clicked.connect(self.klinkenberg)
         self.cancel_button.clicked.connect(self.cancel)
         actions = QHBoxLayout()
-        for button in (self.porosity_button,self.late_button,self.fit_button,self.export_button,self.klinkenberg_button,self.cancel_button):
+        for button in (self.porosity_button,self.late_button,self.fit_button,self.export_button,self.klinkenberg_button,self.compare_button,self.cancel_button):
             actions.addWidget(button)
         left.addStretch()
         split.addWidget(scroll)
@@ -243,7 +276,7 @@ class PermeabilityDialog(QDialog):
         saved = self.project.analysis_settings.get(pulse.uid)
         if saved:
             # Do not silently reinterpret old sessions as a different valve setup.
-            self.set_settings({'initial_upstream_mode':'Combined storage','fdm_backend':'Reference explicit',**saved})
+            self.set_settings({'initial_upstream_mode':'Combined storage','fdm_backend':'Reference explicit','experiment_mode':CLOSED_PULSE,**saved})
         for name, control in self.controls.items():
             if isinstance(control, QComboBox):
                 control.currentIndexChanged.connect(self.inputs_changed)
@@ -303,10 +336,11 @@ class PermeabilityDialog(QDialog):
     def unit_factors(self):
         pressure=PRESSURE_UNITS[self.pressure_unit]
         return dict(length_m=1e-3,diameter_m=1e-3,upstream_volume_m3=1e-6,
-                    downstream_volume_m3=1e-6,upstream_dead_volume_m3=1e-6,
+                    downstream_volume_m3=1e-6,upstream_dead_volume_m3=1e-6,downstream_dead_volume_m3=1e-6,
                     initial_dead_pressure_pa=pressure,viscosity_pa_s=1e-6,slip_pa=pressure,
                     initial_k_m2=MICRODARCY_M2,min_k_m2=MICRODARCY_M2,max_k_m2=MICRODARCY_M2,
                     sigma_up_pa=pressure,sigma_down_pa=pressure,delta_floor_pa=pressure,
+                    pretest_net_stress_pa=pressure,
                     upstream_pressure_correction_pa=pressure,downstream_pressure_correction_pa=pressure)
 
     def set_pressure_unit(self,unit):
@@ -367,8 +401,12 @@ class PermeabilityDialog(QDialog):
         self.controls['upstream_volume_m3'].setValue(v['VU']+v['DU'])
         self.controls['downstream_volume_m3'].setValue(v['VD']+v['DD'])
         self.controls['upstream_dead_volume_m3'].setValue(v['DU'])
+        self.controls['downstream_dead_volume_m3'].setValue(v['DD'])
 
     def estimate_porosity(self):
+        if self.controls['experiment_mode'].currentData() in DRIVEN_MODES:
+            QMessageBox.information(self,'Prescribed pressure','Closed-system Boyle porosity is invalid over a pressure-driven record. Use independently measured connected porosity.')
+            return
         from .porosity_view import PorosityDialog
         dialog = PorosityDialog(self)
         dialog.exec()
@@ -381,6 +419,20 @@ class PermeabilityDialog(QDialog):
         self.redraw()
 
     def redraw(self):
+        mode=self.controls['experiment_mode'].currentData()
+        falloff=mode==FALLOFF
+        driven=mode in DRIVEN_MODES
+        reverse=mode==PREPRESSURIZED_PULSE
+        if driven or reverse:
+            # Make the required topology visible and prevent incompatible combinations.
+            for key,value in [('fdm_backend','Adaptive BDF'),('initial_upstream_mode','Combined storage')]:
+                control=self.controls[key]
+                blocked=control.blockSignals(True)
+                control.setCurrentIndex(control.findData(value))
+                control.blockSignals(blocked)
+        if not driven:
+            control=self.controls['thermal_model']
+            blocked=control.blockSignals(True);control.setCurrentIndex(control.findData(ISOTHERMAL));control.blockSignals(blocked)
         adaptive=self.controls['fdm_backend'].currentData()=='Adaptive BDF'
         self.budget_label.setText('Maximum BDF RHS evaluations' if adaptive else 'Maximum FDM steps per solve')
         self.controls['safety_factor'].setEnabled(not adaptive and not (self.worker and self.worker.isRunning()))
@@ -388,11 +440,35 @@ class PermeabilityDialog(QDialog):
         isolated=self.controls['initial_upstream_mode'].currentData()=='Isolated tank'
         entered=self.controls['dead_pressure_mode'].currentData()=='Entered absolute pressure'
         busy=self.worker is not None and self.worker.isRunning()
+        for key in ('late_start_s','late_end_s','delta_floor_pa'):
+            self.controls[key].setEnabled(not driven and not busy)
+        for key in ('fdm_backend','initial_upstream_mode'):
+            self.controls[key].setEnabled(not (driven or reverse) and not busy)
+        self.controls['downstream_dead_volume_m3'].setEnabled(reverse and not busy)
+        self.controls['downstream_volume_m3'].setEnabled(not falloff and not busy)
+        self.controls['upstream_volume_m3'].setEnabled(not busy)
+        self.controls['thermal_model'].setEnabled(driven and not busy)
+        thermal=self.controls['thermal_model'].currentData()
+        for key in ('upstream_temperature_key','downstream_temperature_key'):
+            self.controls[key].setEnabled(driven and thermal!=ISOTHERMAL and not busy)
+        self.controls['core_temperature_key'].setEnabled(driven and thermal==RECORDED_CORE and not busy)
+        self.controls['core_temperature_c'].setEnabled(driven and thermal==RECORDED_CONSTANT_CORE and not busy)
+        self.late_button.setEnabled(not driven and not busy)
+        self.porosity_button.setEnabled(not driven and not busy)
         self.controls['upstream_dead_volume_m3'].setEnabled(isolated and not busy)
         self.controls['dead_pressure_mode'].setEnabled(isolated and not busy)
         self.controls['initial_dead_pressure_pa'].setEnabled(isolated and entered and not busy)
         charged=self.controls['upstream_volume_m3'].value()-self.controls['upstream_dead_volume_m3'].value()
         self.storage_note.setText(
+            'Atmospheric fall-off: initially equilibrated upstream tank and core; isolate gas supply. '
+            'Measured downstream absolute pressure is imposed as the outlet boundary. '
+            'Downstream storage and Boyle porosity are not used. Enter independent porosity.'
+            if falloff else
+            'Pre-pressurized downstream pulse: upstream and core initially at stabilized high pressure. '
+            'Downstream tank VD is vented while isolated; close exhaust before opening the core-to-VD valve. '
+            'Enter calibrated DD (initially high-pressure), and select the pre-opening pressure windows. '
+            'Both tanks are sealed after opening, so Boyle balance, tail and FDM are available.'
+            if reverse else
             f'Isolated tank: charged VU = (VU+DU) − DU = {charged:.6g} cm³. '
             'Boyle balance uses the pre-opening tank plateau. DU uses core/proxy temperature. '
             'FDM approximates rapid isothermal VU–DU mixing at valve t=0; select a fit start after valve artifacts.'
@@ -413,19 +489,22 @@ class PermeabilityDialog(QDialog):
         for values,color,name in ((trace.upstream_pa,'#35a7ff','Upstream measured'),
                                   (trace.downstream_pa,'#f6b44c','Downstream measured')):
             self.pressure_plot.plot(t,values/PRESSURE_UNITS[self.pressure_unit],pen=pg.mkPen(color,width=1.5),name=name,connect='finite')
-        dp = trace.upstream_pa-trace.downstream_pa
-        mask = np.isfinite(dp)&(dp>0)
-        self.tail_plot.plot(t[mask],np.log(dp[mask]/(trace.initial_upstream_pa-trace.initial_downstream_pa)),
-                            pen=pg.mkPen('#bca7ff'),name='Measured log difference')
-        self.tail_region = pg.LinearRegionItem((settings.late_start_s,settings.late_end_s),
-                                              brush=(100,180,100,45),bounds=(0,float(t[-1])))
-        self.tail_plot.addItem(self.tail_region)
-        self.tail_region.sigRegionChangeFinished.connect(self.region_changed)
+        self.tail_plot.setVisible(not driven)
+        if not driven:
+            dp = trace.upstream_pa-trace.downstream_pa
+            mask = np.isfinite(dp)&(dp>0)
+            self.tail_plot.plot(t[mask],np.log(dp[mask]/(trace.initial_upstream_pa-trace.initial_downstream_pa)),
+                                pen=pg.mkPen('#bca7ff'),name='Measured log difference')
+            self.tail_region = pg.LinearRegionItem((settings.late_start_s,settings.late_end_s),
+                                                  brush=(100,180,100,45),bounds=(0,float(t[-1])))
+            self.tail_plot.addItem(self.tail_region)
+            self.tail_region.sigRegionChangeFinished.connect(self.region_changed)
         fit_region = pg.LinearRegionItem((settings.fit_start_s,settings.fit_end_s),
                                          movable=False,brush=(100,150,200,25))
         self.pressure_plot.addItem(fit_region)
         self.residual_plot.addItem(pg.InfiniteLine(pos=0,angle=0,pen=pg.mkPen('#999')))
-        self.status.setText('Shaded pressure interval = FDM observations; shaded semilog interval = late-time fit. FDM always starts at valve t=0.')
+        self.status.setText('Shaded interval = dynamic-tank FDM observations; opposite measured pressure drives the simulation from valve t=0.'
+            if driven else 'Shaded pressure interval = FDM observations; shaded semilog interval = late-time fit. FDM always starts at valve t=0.')
         if trace.pressure_error:
             self.status.setText('Preview only — '+trace.pressure_error)
 
@@ -466,13 +545,14 @@ class PermeabilityDialog(QDialog):
         for c in self.controls.values():
             c.setEnabled(not busy)
         self.controls['safety_factor'].setEnabled(not busy and self.controls['fdm_backend'].currentData()=='Reference explicit')
-        for button in (self.porosity_button,self.late_button,self.fit_button,self.export_button,self.klinkenberg_button,self.volume_button):
+        for button in (self.porosity_button,self.late_button,self.fit_button,self.export_button,self.klinkenberg_button,self.compare_button,self.volume_button):
             button.setEnabled(not busy)
         self.confirm.setEnabled(not busy)
         self.recording_basis.setEnabled(not busy);self.barometric.setEnabled(not busy)
         self.cancel_button.setEnabled(busy)
         if hasattr(self,'tail_region'):
             self.tail_region.setMovable(not busy)
+        if not busy:self.redraw()
 
     def calculation_complete(self,result):
         if not self.worker.cancel.is_set():
@@ -509,6 +589,23 @@ class PermeabilityDialog(QDialog):
                     f"n={result['samples']}; mean pressure={self.pressure_text(result['mean_absolute_pa'],True)}\n"
                     f"First eigenvalue: {result['theta_1']:.6g}; storage factor: {result['storage_factor']:.6g}\n"
                     'This is apparent gas permeability; intrinsic k needs slip correction across pressures.\n')
+        elif result.get('experiment_mode') in DRIVEN_MODES:
+            t=result['time_s']
+            dynamic=result['dynamic_side'];boundary=result['imposed_side']
+            color='#35a7ff' if dynamic=='upstream' else '#f6b44c'
+            self.pressure_plot.plot(t,np.array(result[f'simulated_{dynamic}_pa'])/PRESSURE_UNITS[self.pressure_unit],
+                pen=pg.mkPen(color,width=3,style=Qt.PenStyle.DashLine),name=dynamic.capitalize()+' FDM')
+            a=np.array([np.nan if v is None else v for v in result[f'{dynamic}_residual_pa']])
+            self.residual_plot.plot(t,a/PRESSURE_UNITS[self.pressure_unit],pen=pg.mkPen(color),name=dynamic.capitalize(),connect='finite')
+            kind='Apparent k (b=0 model)' if result['fixed_slip_pa']==0 else 'Intrinsic k conditional on entered b'
+            text=(f"{kind}: {result['fitted_k_microdarcy']:.6g} µD\n"
+                  f"{result['experiment_mode']} • measured {boundary} boundary • Adaptive BDF\n"
+                  f"Thermal model: {result['thermal_model']}\n"
+                  f"Fixed b: {self.pressure_text(result['fixed_slip_pa'])}\n"
+                  f"{dynamic.capitalize()} RMSE: {self.pressure_text(result[f'rmse_{dynamic}_pa'])}; {boundary} imposed, not fitted\n"
+                  f"Initial core and {dynamic}: {self.pressure_text(result['initial_core_pressure_pa'],True)}\n"
+                  f"N={self.settings().cells}; steps={result['steps']:,}; "
+                  f"inventory + signed boundary gas closure error={result['max_inventory_error']:.3g}\n")
         else:
             t = result['time_s']
             for key,color,name in [('simulated_upstream_pa','#35a7ff','Upstream FDM'),
@@ -540,8 +637,52 @@ class PermeabilityDialog(QDialog):
                 text+=(f"Initial arrangement: {state['mode']}; pre-opening tank plateau "
                        f"{self.pressure_text(state['tank_plateau_pa'],True)}; "
                        f"FDM mixed upstream {self.pressure_text(state['mixed_upstream_pa'],True)}\n")
+            down=result.get('initial_downstream_storage')
+            if result.get('experiment_mode')==PREPRESSURIZED_PULSE and down:
+                text+=(f"Core initially at {self.pressure_text(down['initial_core_pa'],True)}; "
+                       f"vented tank {self.pressure_text(down['tank_plateau_pa'],True)}; "
+                       f"VD+DD mixed {self.pressure_text(down['mixed_downstream_pa'],True)}\n")
         self.summary.setPlainText(text+'\nReview:\n'+'\n'.join('• '+w for w in result['warnings']))
         self.status.setText('Result retained in memory. Use Save pulses to persist the session, or export this result.')
+
+    def compare_tests(self):
+        """Review independently fitted k across modes, keeping slip/stress explicit."""
+        sample=self.pulse.sample_id.strip()
+        if not sample:
+            QMessageBox.information(self,'Set a Sample ID','Assign the same Sample ID to the tests to compare.')
+            return
+        dialog=QDialog(self)
+        dialog.setWindowTitle(f'Cross-validation — {sample}')
+        dialog.resize(1050,430)
+        layout=QVBoxLayout(dialog)
+        browser=QTextBrowser()
+        from html import escape
+        lines=['<p>Compare only valid saved FDM fits for the same sample. Use the same b, porosity, gas viscosity, calibrated upstream volume and comparable temperature/effective stress. '
+               'A prescribed pressure trace is a boundary, not an independent prediction.</p>',
+               '<table border="1" cellspacing="0" cellpadding="5"><tr><th>Test</th><th>Mode</th><th>k (µD)</th><th>b ('+self.pressure_unit+')</th><th>φ (%)</th><th>Pre-test net stress</th><th>Upstream RMSE</th><th>Downstream RMSE</th></tr>']
+        count=0
+        for pulse in self.project.pulses:
+            if pulse.sample_id.strip()!=sample:continue
+            entry=self.project.analysis_results.get(pulse.uid,{}).get('fdm')
+            if not entry:continue
+            try:
+                s=AnalysisSettings(**entry['settings'])
+                if entry['fingerprint']!=analysis_fingerprint(self.project,pulse,s):continue
+                result=entry['result']
+                values=(pulse.label,s.experiment_mode,f"{result['fitted_k_microdarcy']:.6g}",
+                        self.pressure_text(s.slip_pa),f'{100*s.porosity:.4g}',
+                        self.pressure_text(s.pretest_net_stress_pa) if s.pretest_net_stress_pa else 'Unknown',
+                        self.pressure_text(result['rmse_upstream_pa']) if result['rmse_upstream_pa'] is not None else 'Imposed',
+                        self.pressure_text(result['rmse_downstream_pa']) if result['rmse_downstream_pa'] is not None else 'Imposed')
+                lines.append('<tr>'+''.join('<td>'+escape(v)+'</td>' for v in values)+'</tr>')
+                count+=1
+            except (KeyError,ValueError,TypeError):continue
+        lines.append('</table>')
+        if not count:lines.append('<p>No valid saved FDM results for this sample yet.</p>')
+        browser.setHtml(''.join(lines))
+        layout.addWidget(browser)
+        close=QPushButton('Close');close.clicked.connect(dialog.accept);layout.addWidget(close)
+        dialog.exec()
 
     def cancel(self):
         if self.worker:
@@ -581,6 +722,11 @@ class PermeabilityDialog(QDialog):
             method=method,result=result,units='SI unless field explicitly says microdarcy',
             measured=dict(time_s=trace.time_s.tolist(),upstream_pa=_finite_list(trace.upstream_pa),
                           downstream_pa=_finite_list(trace.downstream_pa)))
+        if trace.storage_temperature_k is not None:
+            payload['thermal_inputs']=dict(dynamic_storage_temperature_k=trace.storage_temperature_k.tolist(),
+                core_temperature_k=trace.core_temperature_k.tolist(),
+                initial_storage_temperature_k=trace.initial_storage_temperature_k,
+                initial_core_temperature_k=trace.initial_core_temperature_k)
         path = Path(filename).with_suffix('.json')
         from .pulse_capture_io import protect
         try:
@@ -601,3 +747,4 @@ class PermeabilityDialog(QDialog):
         from .klinkenberg_view import KlinkenbergDialog
         dialog = KlinkenbergDialog(self)
         dialog.exec()
+

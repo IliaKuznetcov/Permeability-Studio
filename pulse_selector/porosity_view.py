@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 from .calibration_view import number
 from .pressure_widgets import PressureSpinBox
 from .porosity import PorosityOptions,porosity_from_pulse,porosity_fingerprint
+from .permeability import PREPRESSURIZED_PULSE
 
 
 class PorosityDialog(QDialog):
@@ -22,11 +23,13 @@ class PorosityDialog(QDialog):
         area=self.screen().availableGeometry()
         self.resize(min(950,int(area.width()*.94)),min(850,int(area.height()*.9)))
         root=QVBoxLayout(self)
+        reverse=self.settings.experiment_mode==PREPRESSURIZED_PULSE
         explanation=QLabel('Estimate connected pore volume from the captured initial/final states. '
             'Connected tank volumes are those currently entered in the analysis window (excluding core pores). '
             'Use the stabilized tank plateau before valve opening, the initial downstream plateau, and the final equalized plateau. '
-            'The initial arrangement and DU pressure come from the analysis window. '
-            'The initial core pressure is assumed to equal the initial downstream pressure; DU uses core/proxy temperature.')
+            'The initial arrangement and dead volumes come from the analysis window. '+
+            ('Core and DD are initially at upstream pressure; VD is isolated and vented. Close the vent before reconnecting VD. DD uses core/proxy temperature.'
+             if reverse else 'The initial core pressure is assumed to equal the initial downstream pressure; DU uses core/proxy temperature.'))
         explanation.setWordWrap(True);root.addWidget(explanation)
         scroll=QScrollArea();scroll.setWidgetResizable(True)
         panel=QWidget();scroll.setWidget(panel);layout=QVBoxLayout(panel)
@@ -57,14 +60,15 @@ class PorosityDialog(QDialog):
             elif role=='core':
                 combo.setCurrentIndex(combo.findData('__downstream__'))
             self.temperatures[role]=combo;form.addRow(label,combo)
-        if all(self.temperatures[k].currentData() for k in ('upstream','downstream')):
+        if not reverse and all(self.temperatures[k].currentData() for k in ('upstream','downstream')):
             self.mode.setCurrentText('Captured temperatures')
         self.mismatch=PressureSpinBox(.000001,10000,1,6,qualifier='')
         self.drift=PressureSpinBox(.000001,10000,1,6,qualifier='/min')
         form.addRow('Maximum final Pu−Pd mismatch (kPa)',self.mismatch)
         form.addRow('Maximum final pressure drift (kPa/min)',self.drift)
         layout.addLayout(form)
-        self.core_confirm=QCheckBox('Core, downstream chamber and downstream tank were initially equilibrated at measured downstream pressure.')
+        self.core_confirm=QCheckBox('Core and DD were initially at upstream pressure; only VD was vented while isolated.'
+            if reverse else 'Core, downstream chamber and downstream tank were initially equilibrated at measured downstream pressure.')
         self.closed_confirm=QCheckBox('Final windows represent equilibrium; no gas was added, vented or lost during the pulse.')
         layout.addWidget(self.core_confirm);layout.addWidget(self.closed_confirm)
         self.status=QLabel('Review the assumptions and temperature mappings, then calculate.')
@@ -157,7 +161,7 @@ class PorosityDialog(QDialog):
               f"(fraction {result['porosity_fraction']:.7g})\n"
               f"Pore volume: {result['pore_volume_cm3']:.7g} cm³; bulk volume: {result['bulk_volume_cm3']:.7g} cm³\n"
               f"Gas model: {result['eos']}; temperatures: {result['temperature_mode']}\n"
-              f"Initial core pressure = downstream initial: {self.analysis.pressure_text(result['initial_core_pressure_pa'],True)}\n"
+              f"Initial core pressure: {self.analysis.pressure_text(result['initial_core_pressure_pa'],True)}\n"
               f"Final common pressure: {self.analysis.pressure_text(result['final_common_pressure_pa'],True)}; "
               f"sensor mismatch: {self.analysis.pressure_text(result['final_pressure_mismatch_pa'])}\n\n")
         state=result.get('initial_storage')
@@ -169,9 +173,12 @@ class PorosityDialog(QDialog):
                    f"downstream initial: {self.analysis.pressure_text(result['pressures_pa']['di'],True)}\n")
             if state['dead_volume_m3']>0:
                 text+=f"Initial DU pressure: {self.analysis.pressure_text(state['initial_dead_pressure_pa'],True)} ({state['dead_pressure_mode']}); DU temperature uses core/proxy sensor.\n"
+        if self.settings.experiment_mode==PREPRESSURIZED_PULSE:
+            text+=(f"Vented VD: {result['vented_downstream_volume_cm3']:.7g} cm³; "
+                   f"pressurized DD: {result['downstream_dead_volume_cm3']:.7g} cm³\n")
         for k,label in [('ui','Upstream initial'),('di','Downstream initial'),('ci','Core initial'),
                         ('uf','Upstream final'),('df','Downstream final'),('cf','Core final'),
-                        ('dui','DU initial'),('duf','DU final')]:
+                        ('dui','DU initial'),('duf','DU final'),('ddi','DD initial'),('ddf','DD final')]:
             if k not in result['temperatures_k']:continue
             text+=f"{label}: T={result['temperatures_k'][k]-273.15:.5g} °C; Z={result['z_factors'][k]:.6g}\n"
         text+='\nReview:\n'+'\n'.join('• '+w for w in result['warnings'])
@@ -217,3 +224,4 @@ class PorosityDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self,'Could not export estimate',str(exc));return
         self.status.setText(f'Exported {path}')
+

@@ -10,6 +10,7 @@ Permeability Studio is a Python/PySide6 desktop application for processing gas p
 - Estimate upstream, downstream, and dead volumes from check-plug expansion measurements.
 - Compute pulse-decay permeability with late-time analysis and finite-difference forward/history-matching models (reference explicit and adaptive BDF integration).
 - Estimate gas-accessible porosity from gas balance and review multiple pulses with Klinkenberg regression.
+- Analyze pre-pressurized downstream-generated closed pulses and atmospheric fall-off (measured outlet pressure, optional recorded-temperature correction), with a same-sample cross-validation table.
 - Inspect plots, model fits, and export analysis/session results.
 
 ## Requirements
@@ -37,6 +38,7 @@ Run `build_windows.bat` on a Windows computer with Python installed to produce `
 - [Permeability analysis](docs/PERMEABILITY_GUIDE.md)
 - [Porosity and Klinkenberg regression](docs/POROSITY_AND_KLINKENBERG.md)
 - [Adaptive FDM](docs/ADAPTIVE_FDM.md)
+- [Experiment modes and cross-validation](docs/EXPERIMENT_MODES.md)
 - [Pressure and vacuum units](docs/VACUUM_AND_PRESSURE_UNITS.md)
 - [Shale Sample 1 reference inputs and dimensions](docs/SHALE_SAMPLE_1_INPUTS.md)
 
@@ -51,3 +53,4 @@ Review the assumptions, pressure basis, calibration topology, convergence, and f
 - `examples/check_plug_session.json`: check-plug volume-calibration session. Open from the calibration tab.
 
 The example datasets are anonymized for source-path and sample-label disclosure; they retain original measured values and acquisition timestamps. [Reference chamber volumes and plug dimensions](docs/SHALE_SAMPLE_1_INPUTS.md) are provided separately for testing; these differ from values stored in the original session and have not replaced them.
+

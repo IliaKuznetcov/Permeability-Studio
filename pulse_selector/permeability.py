@@ -19,6 +19,13 @@ from .fdm_solver import run_fdm
 MICRODARCY_M2 = 9.869233e-19
 SOLVER_SHA = "815e3aa07cbfe838f2e735ae6133b34026be2175"
 TIME_TOLERANCE_S = 1e-6  # Time controls display six decimal places.
+CLOSED_PULSE = 'Closed pulse decay'
+PREPRESSURIZED_PULSE = 'Pre-pressurized downstream pulse'
+FALLOFF = 'Atmospheric fall-off'
+DRIVEN_MODES = (FALLOFF,)
+ISOTHERMAL = 'Isothermal'
+RECORDED_CONSTANT_CORE = 'Recorded tanks; constant core T'
+RECORDED_CORE = 'Recorded tanks and core/proxy T'
 
 
 @dataclass(frozen=True)
@@ -53,9 +60,32 @@ class AnalysisSettings:
     upstream_pressure_correction_pa: float = 0.0
     downstream_pressure_correction_pa: float = 0.0
     fdm_backend: str = 'Reference explicit'
+    experiment_mode: str = CLOSED_PULSE
+    pretest_net_stress_pa: float = 0.0  # Optional measured nominal value; zero means unspecified.
+    thermal_model: str = ISOTHERMAL
+    upstream_temperature_key: str = ''
+    downstream_temperature_key: str = ''
+    core_temperature_key: str = ''
+    core_temperature_c: float = 25.0
+    downstream_dead_volume_m3: float = 0.0
 
     def validate(self):
         values = asdict(self)
+        if self.experiment_mode not in (CLOSED_PULSE, PREPRESSURIZED_PULSE, FALLOFF):
+            raise ValueError('Choose a supported experiment mode.')
+        if self.pretest_net_stress_pa < 0:
+            raise ValueError('Pre-test net stress cannot be negative (zero means unspecified).')
+        if self.thermal_model not in (ISOTHERMAL,RECORDED_CONSTANT_CORE,RECORDED_CORE) or self.core_temperature_c<=-273.15:
+            raise ValueError('Choose a valid thermal model and temperature.')
+        if self.experiment_mode in (PREPRESSURIZED_PULSE,FALLOFF):
+            if self.fdm_backend != 'Adaptive BDF':
+                raise ValueError('Downstream-generated pulse and fall-off require Adaptive BDF.')
+            if self.initial_upstream_mode != 'Combined storage':
+                raise ValueError('For downstream-generated pulse and fall-off, the upstream tank and core must initially be equilibrated and connected.')
+        if self.experiment_mode!=FALLOFF and self.thermal_model!=ISOTHERMAL:
+            raise ValueError('Recorded-temperature correction is supported for pressure-driven experiments only.')
+        if self.experiment_mode==PREPRESSURIZED_PULSE and not 0<=self.downstream_dead_volume_m3<self.downstream_volume_m3:
+            raise ValueError('Require 0 ≤ DD < connected downstream volume VD+DD.')
         if self.fdm_backend not in ('Reference explicit','Adaptive BDF'):
             raise ValueError('Choose Reference explicit or Adaptive BDF for the FDM solver.')
         if not all(np.isfinite(v) for v in values.values() if not isinstance(v, str)):
@@ -74,7 +104,10 @@ class AnalysisSettings:
             raise ValueError("Use safety factor in (0, 0.8] and a valid step budget.")
         if not 0 < self.min_k_m2 < self.initial_k_m2 < self.max_k_m2:
             raise ValueError("Require 0 < minimum k < initial k < maximum k.")
-        for a, b in ((self.fit_start_s, self.fit_end_s), (self.late_start_s, self.late_end_s)):
+        intervals = [(self.fit_start_s, self.fit_end_s)]
+        if self.experiment_mode not in DRIVEN_MODES:
+            intervals.append((self.late_start_s, self.late_end_s))
+        for a, b in intervals:
             if not 0 <= a < b:
                 raise ValueError("Fit intervals must have 0 <= start < end, in seconds from valve opening.")
         validate_initial_storage(self)
@@ -113,6 +146,22 @@ def initial_upstream_state(trace, settings):
                 mixed_upstream_pa=float(mixed), dead_pressure_mode=settings.dead_pressure_mode)
 
 
+def initial_downstream_state(trace,settings):
+    """Before the negative pulse, vented VD is isolated from pressurized DD/core."""
+    reverse=settings.experiment_mode==PREPRESSURIZED_PULSE
+    dd=settings.downstream_dead_volume_m3 if reverse else 0.
+    vd=settings.downstream_volume_m3-dd
+    core=trace.initial_upstream_pa if reverse else trace.initial_downstream_pa
+    mixed=(vd*trace.initial_downstream_pa+dd*core)/settings.downstream_volume_m3
+    half_cell=(settings.porosity*np.pi*settings.diameter_m**2/4*settings.length_m/(2*settings.cells)
+               if reverse else 0.)
+    node=(settings.downstream_volume_m3*mixed+half_cell*core)/(settings.downstream_volume_m3+half_cell)
+    return dict(vented_volume_m3=float(vd),dead_volume_m3=float(dd),
+                tank_plateau_pa=float(trace.initial_downstream_pa),initial_core_pa=float(core),
+                mixed_downstream_pa=float(mixed),initial_boundary_node_pa=float(node),
+                boundary_half_cell_m3=float(half_cell))
+
+
 @dataclass(frozen=True)
 class PulseTrace:
     time_s: np.ndarray
@@ -124,6 +173,10 @@ class PulseTrace:
     final_downstream_pa: float
     warnings: tuple[str, ...] = ()
     pressure_error: str = ''
+    storage_temperature_k: np.ndarray | None = None
+    core_temperature_k: np.ndarray | None = None
+    initial_storage_temperature_k: float | None = None
+    initial_core_temperature_k: float | None = None
 
 
 def validate_absolute_states(trace):
@@ -180,7 +233,8 @@ def extract_trace(project, pulse, settings, *, preview=False):
             if not preview:
                 raise ValueError(pressure_error)
             break
-    if not preview and max(settings.fit_end_s, settings.late_end_s) > t[-1] + TIME_TOLERANCE_S:
+    end = settings.fit_end_s if settings.experiment_mode in DRIVEN_MODES else max(settings.fit_end_s, settings.late_end_s)
+    if not preview and end > t[-1] + TIME_TOLERANCE_S:
         raise ValueError("Analysis intervals must end within the captured transient.")
     initial = [pulse.initial[k].mean * 1000 + offset + c for k,c in zip((settings.upstream_key, settings.downstream_key),corrections)]
     final = [pulse.final[k].mean * 1000 + offset + c for k,c in zip((settings.upstream_key, settings.downstream_key),corrections)]
@@ -190,9 +244,18 @@ def extract_trace(project, pulse, settings, *, preview=False):
     except ValueError as exc:
         if not preview:raise
         pressure_error=str(exc)
-    if initial[0] <= initial[1]:
+    if settings.experiment_mode not in DRIVEN_MODES and initial[0] <= initial[1]:
         raise ValueError("This implementation requires initial upstream pressure > downstream pressure. Check channel assignments.")
-    warnings = ["Ideal gas, constant viscosity and isothermal flow; core initially at downstream pressure."]
+    if settings.experiment_mode in DRIVEN_MODES:
+        warnings = ["Ideal gas, constant viscosity; core initially equilibrated at the upstream pressure. The outlet is open and measured downstream pressure is an imposed boundary."]
+        if t[0] > 0:
+            warnings.append("Imposed pressure from valve opening to the first retained sample is held at that first sample's value. Review acquisition timing and valve artifacts.")
+    elif settings.experiment_mode==PREPRESSURIZED_PULSE:
+        warnings=["Ideal gas, constant viscosity, isothermal flow; core and DD initially at upstream pressure, VD initially vented and isolated from core. Vent and gas supply must be closed during pulse."]
+    else:
+        warnings = ["Ideal gas, constant viscosity and isothermal flow; core initially at downstream pressure."]
+    if settings.pretest_net_stress_pa:
+        warnings.append(f"Entered nominal pre-test net stress = {settings.pretest_net_stress_pa/1000:.6g} kPa. This is metadata, not a stress-dependent flow law.")
     if any(corrections):
         warnings.append(f'User-entered pressure corrections: upstream {corrections[0]:.7g} Pa; downstream {corrections[1]:.7g} Pa. Corrections apply to both plateaus and transient; verify calibration independently.')
     for c in snapshot.channels:
@@ -204,7 +267,33 @@ def extract_trace(project, pulse, settings, *, preview=False):
         warnings.append("No temperature channel: the isothermal assumption cannot be checked from this recording.")
     if (initial[0] - initial[1]) / np.mean(initial) > 0.1:
         warnings.append("Large initial pressure pulse: late-time linearization and Darcy-only transport require review.")
-    return PulseTrace(t, *arrays, *initial, *final, tuple(warnings),pressure_error)
+    ts=tc=tsi=tci=None
+    if settings.experiment_mode in DRIVEN_MODES and settings.thermal_model!=ISOTHERMAL:
+        def temperatures(key):
+            if key not in channels or channels[key].quantity!='Temperature':
+                raise ValueError('Select temperature channels for the chosen thermal model.')
+            values=display_values(data[key].to_numpy(float),channels[key],'K')
+            start=pulse.initial[key].mean+273.15  # ROI stats use °C.
+            if not np.isfinite(values).all() or np.any(values<=0) or not np.isfinite(start) or start<=0:
+                raise ValueError('Temperature correction requires complete and positive Kelvin readings and initial ROI.')
+            return values,float(start)
+        # Validate both recorded tank channels. Only the dynamic storage tank
+        # contributes a mass term; the imposed pressure already represents the other tank.
+        tu,tui=temperatures(settings.upstream_temperature_key)
+        td,tdi=temperatures(settings.downstream_temperature_key)
+        if settings.upstream_temperature_key==settings.downstream_temperature_key:
+            raise ValueError('Select different upstream and downstream temperature channels.')
+        ts,tsi=(tu,tui) if settings.experiment_mode==FALLOFF else (td,tdi)
+        if settings.thermal_model==RECORDED_CORE:
+            tc,tci=temperatures(settings.core_temperature_key)
+            warnings.append('Recorded core/proxy T imposed uniformly along the core; verify that the selected sensor represents core gas temperature.')
+        else:
+            tci=settings.core_temperature_c+273.15
+            tc=np.full_like(t,tci)
+            warnings.append('Tank storage corrected using recorded temperature; uniform constant core T is entered separately.')
+    elif settings.experiment_mode in DRIVEN_MODES:
+        warnings.append('Isothermal pressure-driven model; compare recorded temperature changes and optionally enable measured-temperature correction.')
+    return PulseTrace(t, *arrays, *initial, *final, tuple(warnings),pressure_error,ts,tc,tsi,tci)
 
 
 def storage_eigenvalue(a, c):
@@ -227,6 +316,8 @@ def late_time(trace, settings):
     No pressure offset or drift is fitted; low/nonpositive differences are excluded.
     """
     settings.validate()
+    if settings.experiment_mode in DRIVEN_MODES:
+        raise ValueError('Closed-system Dicker–Smits/Brace estimates do not apply to a pressure-driven record. Use FDM history match.')
     validate_absolute_states(trace)
     if trace.pressure_error:raise ValueError(trace.pressure_error)
     t = trace.time_s
@@ -272,6 +363,7 @@ def late_time(trace, settings):
     if first is not None and last is not None and abs(first-last)/abs(slope) > 0.2:
         warnings.append("First/second half tail slopes differ by >20%; a single late-time mode is not established.")
     return dict(method='Dicker–Smits and Brace, ideal-gas linearization',
+                experiment_mode=settings.experiment_mode,
                 k_apparent_m2=float(corrected), k_apparent_microdarcy=float(corrected/MICRODARCY_M2),
                 brace_microdarcy=float(brace/MICRODARCY_M2), slope_per_s=float(slope),
                 intercept=float(intercept), r_squared=float(1-sse/sst),
@@ -299,16 +391,29 @@ def simulate(trace, settings, k, *, cancel=None):
     if trace.pressure_error:raise ValueError(trace.pressure_error)
     if not np.isfinite(k) or k <= 0:
         raise ValueError("Permeability must be finite and positive.")
+    if settings.experiment_mode in DRIVEN_MODES:
+        from .falloff import run_falloff
+        falling=settings.experiment_mode==FALLOFF
+        return run_falloff(V_up=settings.upstream_volume_m3 if falling else settings.downstream_volume_m3,
+            L=settings.length_m,D=settings.diameter_m,porosity=settings.porosity,
+            k=k,mu=settings.viscosity_pa_s,b=settings.slip_pa,
+            P_initial=trace.initial_upstream_pa if falling else trace.initial_downstream_pa,time_s=trace.time_s,
+            outlet_pa=trace.downstream_pa if falling else trace.upstream_pa,N=settings.cells,
+            max_evaluations=settings.max_steps,check_cancel=lambda:_check_cancel(cancel),
+            storage_temperature_k=trace.storage_temperature_k,core_temperature_k=trace.core_temperature_k,
+            initial_storage_temperature_k=trace.initial_storage_temperature_k,
+            initial_core_temperature_k=trace.initial_core_temperature_k)
     state = initial_upstream_state(trace, settings)
+    downstream=initial_downstream_state(trace,settings)
     initial_up = state['mixed_upstream_pa']
-    if initial_up <= trace.initial_downstream_pa:
+    if initial_up <= downstream['mixed_downstream_pa']:
         raise ValueError('Mixed upstream pressure must exceed initial downstream pressure for this forward pulse model.')
     if settings.fdm_backend=='Adaptive BDF':
         from .adaptive_fdm import run_adaptive_fdm
         return run_adaptive_fdm(V_up=settings.upstream_volume_m3,V_down=settings.downstream_volume_m3,
             L=settings.length_m,D=settings.diameter_m,porosity=settings.porosity,k=k,
             mu=settings.viscosity_pa_s,b=settings.slip_pa,P_up_initial=initial_up,
-            P_down_initial=trace.initial_downstream_pa,N=settings.cells,
+            P_down_initial=downstream['initial_boundary_node_pa'],P_core_initial=downstream['initial_core_pa'],N=settings.cells,
             t_end=float(trace.time_s[-1]),max_evaluations=settings.max_steps,
             check_cancel=lambda:_check_cancel(cancel))
     dx = settings.length_m/settings.cells
@@ -345,6 +450,8 @@ def history_match(trace, settings, *, cancel=None, progress=None):
     cache. Adaptive curves use the integrator's dense interpolation.
     """
     settings.validate()
+    if settings.experiment_mode in DRIVEN_MODES:
+        return history_match_driven(trace,settings,cancel=cancel,progress=progress)
     t = trace.time_s
     window = ((t >= settings.fit_start_s-TIME_TOLERANCE_S) &
               (t <= settings.fit_end_s+TIME_TOLERANCE_S))
@@ -390,8 +497,9 @@ def history_match(trace, settings, *, cancel=None, progress=None):
     area = np.pi*settings.diameter_m**2/4
     vp = settings.porosity*area*settings.length_m
     initial_state = initial_upstream_state(trace, settings)
+    initial_down=initial_downstream_state(trace,settings)
     equilibrium = (settings.upstream_volume_m3*initial_state['mixed_upstream_pa'] +
-        (settings.downstream_volume_m3+vp)*trace.initial_downstream_pa)/(
+        settings.downstream_volume_m3*initial_down['mixed_downstream_pa']+vp*initial_down['initial_core_pa'])/(
         settings.upstream_volume_m3+settings.downstream_volume_m3+vp)
     observed_final = (trace.final_upstream_pa+trace.final_downstream_pa)/2
     p_ref = float((np.mean(trace.upstream_pa[masks[0]])+
@@ -399,6 +507,8 @@ def history_match(trace, settings, *, cancel=None, progress=None):
     warnings = list(trace.warnings)
     if initial_state['dead_volume_m3'] > 0:
         warnings.append('FDM approximates instantaneous isothermal VU–DU mixing with no core flow during mixing. Exclude valve-opening artifacts from the fit; simulation still starts at valve t=0. DU and core initially share the assumed core temperature.')
+    if settings.experiment_mode==PREPRESSURIZED_PULSE:
+        warnings.append('Reverse pulse: core and DD start at upstream pressure; FDM approximates rapid isothermal VD–DD mixing. Select a fit window after valve-opening artifacts. Verify that DD and VD are correctly calibrated.')
     warnings.append("One pulse fits k with b fixed; this does not independently identify intrinsic permeability and slip.")
     if direct['max_inventory_error'] > 1e-3:
         warnings.append("FDM inventory drift exceeds 0.1%; refine the spatial grid/timestep and check sensitivity before interpreting this fit.")
@@ -412,9 +522,10 @@ def history_match(trace, settings, *, cancel=None, progress=None):
     if interpolation_difference > min(settings.sigma_up_pa,settings.sigma_down_pa)*0.1:
         warnings.append("Time interpolation error is material relative to entered pressure noise; reduce the timestep safety factor.")
     return dict(method=f'{settings.fdm_backend} FDM, fixed-slip single-pulse least squares',
+        experiment_mode=settings.experiment_mode,
         fdm_backend=settings.fdm_backend,adaptive_diagnostics={key:direct[key] for key in
             ('engine_version','nfev','njev','nlu','rtol','atol_pa') if key in direct},
-        solver_blob_sha=SOLVER_SHA, initial_storage=initial_state,
+        solver_blob_sha=SOLVER_SHA, initial_storage=initial_state,initial_downstream_storage=initial_down,
         fitted_k_m2=k, fitted_k_microdarcy=k/MICRODARCY_M2,
         fixed_slip_pa=settings.slip_pa, apparent_at_mean_microdarcy=k*(1+settings.slip_pa/p_ref)/MICRODARCY_M2,
         mean_absolute_pa=p_ref, rmse_upstream_pa=rmse[0], rmse_downstream_pa=rmse[1],
@@ -425,6 +536,82 @@ def history_match(trace, settings, *, cancel=None, progress=None):
         max_inventory_error=float(direct['max_inventory_error']), dx_m=float(direct['dx']),
         dt_s=float(direct['dt']) if direct['dt'] is not None else None, steps=int(direct['num_steps']),
         scaling_check_max_pa=interpolation_difference, warnings=warnings)
+
+
+def history_match_driven(trace, settings, *, cancel=None, progress=None):
+    """Fit dynamic tank only; opposite measured pressure is a boundary input.
+
+    A time-dependent outlet invalidates the closed solver's k*t cache, so
+    every trial integrates the actual imposed pressure history.
+    """
+    falling=settings.experiment_mode==FALLOFF
+    observed=trace.upstream_pa if falling else trace.downstream_pa
+    imposed=trace.downstream_pa if falling else trace.upstream_pa
+    initial=trace.initial_upstream_pa if falling else trace.initial_downstream_pa
+    sigma=settings.sigma_up_pa if falling else settings.sigma_down_pa
+    boundary_sigma=settings.sigma_down_pa if falling else settings.sigma_up_pa
+    t=trace.time_s
+    mask=(t>=settings.fit_start_s-TIME_TOLERANCE_S)&(
+        t<=settings.fit_end_s+TIME_TOLERANCE_S)&np.isfinite(observed)
+    if mask.sum()<5:
+        raise ValueError('Pressure-driven fit needs at least five finite dynamic-tank observations.')
+    if not np.isfinite(imposed).all():
+        raise ValueError('Pressure-driven FDM requires a complete measured boundary history.')
+    if (falling and initial<=np.min(imposed)) or (not falling and initial>=np.max(imposed)):
+        raise ValueError('Measured boundary does not create the expected pressure gradient.')
+    if np.ptp(observed[mask])<=sigma:
+        raise ValueError('Selected dynamic-tank fitting interval has no resolvable pressure change.')
+    evaluations=0
+    def residual(x):
+        nonlocal evaluations
+        k=float(np.exp(x[0]))
+        evaluations+=1
+        if progress:progress(f"Pressure-driven FDM evaluation {evaluations}: k={k/MICRODARCY_M2:.5g} µD")
+        direct=simulate(trace,settings,k,cancel=cancel)
+        return (direct['evaluate_upstream'](t[mask])-observed[mask])/sigma
+
+    fit=least_squares(residual,[np.log(settings.initial_k_m2)],
+        bounds=([np.log(settings.min_k_m2)],[np.log(settings.max_k_m2)]),
+        diff_step=1e-4,max_nfev=40,ftol=1e-8,xtol=1e-8,gtol=1e-8)
+    if not fit.success:
+        raise ValueError('Pressure-driven fit did not converge: '+fit.message)
+    k=float(np.exp(fit.x[0]))
+    direct=simulate(trace,settings,k,cancel=cancel)
+    prediction=direct['evaluate_upstream'](t)
+    res=prediction-observed
+    warnings=list(trace.warnings)
+    warnings.extend([
+        ('Downstream' if falling else 'Upstream')+' pressure is imposed, not independently predicted or included in residuals. Sensor must represent the pressure at the core boundary; tubing or valve losses are not modeled.',
+        'Gas exchange through imposed boundary: closed Boyle porosity and Dicker–Smits tail analysis are invalid for this entire record. Use independently measured porosity and calibrated dynamic tank volume.',
+        'Fixed b: one transient does not independently identify intrinsic k and gas slip. Pore-pressure changes alter net stress if confinement is constant; no stress-dependence or inertial flow is modeled.',
+    ])
+    if t[0]>0 and not any('first retained sample' in w for w in warnings):
+        warnings.append('Hold first measured boundary pressure back to valve t=0; review sampling delay.')
+    if direct['max_inventory_error']>1e-3:
+        warnings.append('Open inventory plus cumulative exported inventory deviates by >0.1%; refine grid/tolerances.')
+    if np.any(np.abs(fit.x[0]-np.log([settings.min_k_m2,settings.max_k_m2]))<.02):
+        warnings.append('Permeability reached a search bound; review model adequacy.')
+    if np.ptp(imposed[mask])>3*boundary_sigma:
+        warnings.append('Boundary pressure changes over the fitting interval; measured forcing is used.')
+    dynamic='upstream' if falling else 'downstream'
+    boundary='downstream' if falling else 'upstream'
+    return dict(method=f'Pressure-driven FDM, fixed-slip {dynamic}-only least squares',
+        experiment_mode=settings.experiment_mode,fdm_backend='Adaptive BDF',thermal_model=settings.thermal_model,
+        dynamic_side=dynamic,imposed_side=boundary,
+        adaptive_diagnostics={key:direct[key] for key in ('engine_version','nfev','njev','nlu','rtol','atol_pa')},
+        fitted_k_m2=k,fitted_k_microdarcy=k/MICRODARCY_M2,fixed_slip_pa=settings.slip_pa,
+        rmse_upstream_pa=float(np.sqrt(np.mean(res[mask]**2))) if falling else None,
+        rmse_downstream_pa=None if falling else float(np.sqrt(np.mean(res[mask]**2))),
+        normalized_cost=float(fit.cost),evaluations=evaluations,
+        time_s=t.tolist(),
+        **{f'simulated_{dynamic}_pa':prediction.tolist(),f'imposed_{boundary}_pa':imposed.tolist(),
+           f'{dynamic}_residual_pa':_finite_list(res),f'{boundary}_residual_pa':None},
+        initial_core_pressure_pa=float(initial),
+        observed_final_upstream_pa=float(trace.final_upstream_pa),observed_final_downstream_pa=float(trace.final_downstream_pa),
+        exported_inventory_pa_m3=float(direct['exported_inventory'][-1]),
+        inventory_reference_temperature_k=direct['inventory_reference_temperature_k'],
+        max_inventory_error=float(direct['max_inventory_error']),dx_m=float(direct['dx']),
+        dt_s=None,steps=int(direct['num_steps']),warnings=warnings)
 
 
 def _finite_list(values):
@@ -442,11 +629,20 @@ def analysis_fingerprint(project, pulse, settings):
     # Loading a session normalizes Time to float; 60 and 60.0 are the same sample.
     samples=samples.astype(float)
     sample_hash = sha256(samples.to_json(orient='split',double_precision=10).encode()).hexdigest()
-    signature = dict(pulse=asdict(pulse), settings=asdict(settings),
+    saved_settings=asdict(settings)
+    # Preserve the exact pre-existing fingerprint for legacy closed runs.
+    if settings.experiment_mode==CLOSED_PULSE and settings.pretest_net_stress_pa==0 and settings.thermal_model==ISOTHERMAL:
+        for key in ('experiment_mode','pretest_net_stress_pa','thermal_model','upstream_temperature_key',
+                    'downstream_temperature_key','core_temperature_key','core_temperature_c','downstream_dead_volume_m3'):
+            saved_settings.pop(key)
+    signature = dict(pulse=asdict(pulse), settings=saved_settings,
         basis=project.pressure_basis, barometric_kpa=project.barometric_kpa,
         solver=SOLVER_SHA, sample_hash=sample_hash,
         channels=[asdict(c) for c in snapshot.channels])
-    if settings.fdm_backend=='Adaptive BDF':
+    if settings.experiment_mode in DRIVEN_MODES:
+        from .falloff import ENGINE_VERSION,RTOL,ATOL_PA
+        signature['open_outlet_integrator']=dict(version=ENGINE_VERSION,rtol=RTOL,atol_pa=ATOL_PA)
+    elif settings.fdm_backend=='Adaptive BDF':
         from .adaptive_fdm import ENGINE_VERSION,RTOL,ATOL_PA
         signature['adaptive_integrator']=dict(version=ENGINE_VERSION,rtol=RTOL,atol_pa=ATOL_PA)
     return sha256(json.dumps(signature, sort_keys=True, allow_nan=False).encode()).hexdigest()
@@ -460,6 +656,8 @@ def fit_klinkenberg(records):
     """
     if len(records) < 3:
         raise ValueError("At least three accepted late-time estimates are required.")
+    if any(r.get('experiment_mode') in DRIVEN_MODES for r in records):
+        raise ValueError('Pressure-driven fits cannot be used as closed pulse-decay tail estimates.')
     p = np.array([r['mean_absolute_pa'] for r in records])
     k = np.array([r['k_apparent_m2'] for r in records])
     if not np.isfinite(p).all() or not np.isfinite(k).all() or min(p) <= 0 or min(k) <= 0:
@@ -475,3 +673,4 @@ def fit_klinkenberg(records):
     return dict(intrinsic_k_m2=float(intercept), intrinsic_microdarcy=float(intercept/MICRODARCY_M2),
         slip_pa=float(slope/intercept*1e6), samples=len(records),
         r_squared=float(1-np.sum((k-prediction)**2)/np.sum((k-k.mean())**2)) if np.ptp(k)>0 else None)
+
