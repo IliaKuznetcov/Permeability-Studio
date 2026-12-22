@@ -6,7 +6,7 @@ time-scaling for efficient fixed-slip inversion, and experimental data handling.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 from threading import Event
@@ -23,6 +23,9 @@ CLOSED_PULSE = 'Closed pulse decay'
 PREPRESSURIZED_PULSE = 'Pre-pressurized downstream pulse'
 FALLOFF = 'Atmospheric fall-off'
 DRIVEN_MODES = (FALLOFF,)
+FIXED_SLIP = 'Fixed b'
+VARIABLE_SLIP = 'Fit k and b'
+JOINT_SLIP_VERSION = 'falloff-joint-v1'
 ISOTHERMAL = 'Isothermal'
 RECORDED_CONSTANT_CORE = 'Recorded tanks; constant core T'
 RECORDED_CORE = 'Recorded tanks and core/proxy T'
@@ -68,6 +71,11 @@ class AnalysisSettings:
     core_temperature_key: str = ''
     core_temperature_c: float = 25.0
     downstream_dead_volume_m3: float = 0.0
+    outlet_average_samples: int = 1  # 1: unchanged measured outlet
+    outlet_preserve_s: float = 60.0
+    slip_fit_mode: str = FIXED_SLIP
+    min_slip_pa: float = 0.0
+    max_slip_pa: float = 689475.7293168  # 100 psi
 
     def validate(self):
         values = asdict(self)
@@ -78,18 +86,32 @@ class AnalysisSettings:
         if self.thermal_model not in (ISOTHERMAL,RECORDED_CONSTANT_CORE,RECORDED_CORE) or self.core_temperature_c<=-273.15:
             raise ValueError('Choose a valid thermal model and temperature.')
         if self.experiment_mode in (PREPRESSURIZED_PULSE,FALLOFF):
-            if self.fdm_backend != 'Adaptive BDF':
-                raise ValueError('Downstream-generated pulse and fall-off require Adaptive BDF.')
+            permitted = ('Adaptive BDF','Adaptive Radau') if self.experiment_mode==FALLOFF else ('Adaptive BDF',)
+            if self.fdm_backend not in permitted:
+                raise ValueError('Fall-off requires Adaptive BDF or Adaptive Radau; downstream-generated closed pulses require Adaptive BDF.')
             if self.initial_upstream_mode != 'Combined storage':
                 raise ValueError('For downstream-generated pulse and fall-off, the upstream tank and core must initially be equilibrated and connected.')
         if self.experiment_mode!=FALLOFF and self.thermal_model!=ISOTHERMAL:
             raise ValueError('Recorded-temperature correction is supported for pressure-driven experiments only.')
         if self.experiment_mode==PREPRESSURIZED_PULSE and not 0<=self.downstream_dead_volume_m3<self.downstream_volume_m3:
             raise ValueError('Require 0 ≤ DD < connected downstream volume VD+DD.')
-        if self.fdm_backend not in ('Reference explicit','Adaptive BDF'):
-            raise ValueError('Choose Reference explicit or Adaptive BDF for the FDM solver.')
+        if self.fdm_backend not in ('Reference explicit','Adaptive BDF','Adaptive Radau'):
+            raise ValueError('Choose a supported FDM time integrator.')
+        if self.fdm_backend == 'Adaptive Radau' and self.experiment_mode != FALLOFF:
+            raise ValueError('Adaptive Radau is available for atmospheric fall-off only.')
         if not all(np.isfinite(v) for v in values.values() if not isinstance(v, str)):
             raise ValueError("Analysis inputs must be finite.")
+        if (int(self.outlet_average_samples)!=self.outlet_average_samples or
+                not 1<=self.outlet_average_samples<=1000 or self.outlet_preserve_s<0):
+            raise ValueError('Use 1–1000 outlet samples per block and a nonnegative initial raw duration.')
+        if self.slip_fit_mode not in (FIXED_SLIP, VARIABLE_SLIP):
+            raise ValueError('Choose a supported slip fitting mode.')
+        if self.slip_fit_mode == VARIABLE_SLIP:
+            if self.experiment_mode != FALLOFF:
+                raise ValueError('Joint k and b fitting is available for atmospheric fall-off only.')
+            if not (0 <= self.min_slip_pa < self.max_slip_pa and
+                    self.min_slip_pa <= self.slip_pa <= self.max_slip_pa):
+                raise ValueError('Require 0 <= minimum b < maximum b, and initial b within the bounds.')
         if self.upstream_key == self.downstream_key:
             raise ValueError("Choose different upstream and downstream pressure channels.")
         for name in ('length_m', 'diameter_m', 'upstream_volume_m3', 'downstream_volume_m3',
@@ -383,6 +405,15 @@ def _check_cancel(cancel):
         raise CancelledError("Analysis cancelled; no result was saved.")
 
 
+def falloff_outlet(trace,settings):
+    """Return the imposed pressure, leaving the measured recording untouched."""
+    if settings.experiment_mode != FALLOFF or settings.outlet_average_samples==1:
+        return trace.downstream_pa
+    from .falloff import average_outlet_pressure
+    return average_outlet_pressure(trace.time_s,trace.downstream_pa,
+                                   settings.outlet_average_samples,settings.outlet_preserve_s)
+
+
 def simulate(trace, settings, k, *, cancel=None):
     """Run the selected integrator after shared physical-input validation."""
     _check_cancel(cancel)
@@ -398,11 +429,12 @@ def simulate(trace, settings, k, *, cancel=None):
             L=settings.length_m,D=settings.diameter_m,porosity=settings.porosity,
             k=k,mu=settings.viscosity_pa_s,b=settings.slip_pa,
             P_initial=trace.initial_upstream_pa if falling else trace.initial_downstream_pa,time_s=trace.time_s,
-            outlet_pa=trace.downstream_pa if falling else trace.upstream_pa,N=settings.cells,
+            outlet_pa=falloff_outlet(trace,settings) if falling else trace.upstream_pa,N=settings.cells,
             max_evaluations=settings.max_steps,check_cancel=lambda:_check_cancel(cancel),
             storage_temperature_k=trace.storage_temperature_k,core_temperature_k=trace.core_temperature_k,
             initial_storage_temperature_k=trace.initial_storage_temperature_k,
-            initial_core_temperature_k=trace.initial_core_temperature_k)
+            initial_core_temperature_k=trace.initial_core_temperature_k,
+             integrator="Radau" if settings.fdm_backend=="Adaptive Radau" else "BDF")
     state = initial_upstream_state(trace, settings)
     downstream=initial_downstream_state(trace,settings)
     initial_up = state['mixed_upstream_pa']
@@ -546,7 +578,8 @@ def history_match_driven(trace, settings, *, cancel=None, progress=None):
     """
     falling=settings.experiment_mode==FALLOFF
     observed=trace.upstream_pa if falling else trace.downstream_pa
-    imposed=trace.downstream_pa if falling else trace.upstream_pa
+    raw_imposed=trace.downstream_pa if falling else trace.upstream_pa
+    imposed=falloff_outlet(trace,settings) if falling else raw_imposed
     initial=trace.initial_upstream_pa if falling else trace.initial_downstream_pa
     sigma=settings.sigma_up_pa if falling else settings.sigma_down_pa
     boundary_sigma=settings.sigma_down_pa if falling else settings.sigma_up_pa
@@ -555,57 +588,131 @@ def history_match_driven(trace, settings, *, cancel=None, progress=None):
         t<=settings.fit_end_s+TIME_TOLERANCE_S)&np.isfinite(observed)
     if mask.sum()<5:
         raise ValueError('Pressure-driven fit needs at least five finite dynamic-tank observations.')
-    if not np.isfinite(imposed).all():
-        raise ValueError('Pressure-driven FDM requires a complete measured boundary history.')
+    if not np.isfinite(raw_imposed).all() or np.any(raw_imposed<=0):
+        raise ValueError('Pressure-driven FDM requires a complete positive measured boundary history.')
     if (falling and initial<=np.min(imposed)) or (not falling and initial>=np.max(imposed)):
         raise ValueError('Measured boundary does not create the expected pressure gradient.')
     if np.ptp(observed[mask])<=sigma:
         raise ValueError('Selected dynamic-tank fitting interval has no resolvable pressure change.')
+    settings.validate()
+    joint=settings.slip_fit_mode==VARIABLE_SLIP
     evaluations=0
-    def residual(x):
+    def evaluate(k,b):
         nonlocal evaluations
-        k=float(np.exp(x[0]))
         evaluations+=1
-        if progress:progress(f"Pressure-driven FDM evaluation {evaluations}: k={k/MICRODARCY_M2:.5g} µD")
-        direct=simulate(trace,settings,k,cancel=cancel)
+        if progress:
+            suffix=f", b={b/1000:.5g} kPa" if joint else ""
+            progress(f"Pressure-driven FDM evaluation {evaluations}: k={k/MICRODARCY_M2:.5g} µD"+suffix)
+        direct=simulate(trace,replace(settings,slip_pa=b) if joint else settings,k,cancel=cancel)
         return (direct['evaluate_upstream'](t[mask])-observed[mask])/sigma
 
-    fit=least_squares(residual,[np.log(settings.initial_k_m2)],
-        bounds=([np.log(settings.min_k_m2)],[np.log(settings.max_k_m2)]),
-        diff_step=1e-4,max_nfev=40,ftol=1e-8,xtol=1e-8,gtol=1e-8)
+    slip_diagnostics={}
+    if joint:
+        # Scale independent variables to O(1), allowing b=0 in the bounds.
+        # An absolute perturbation avoids vanishing relative steps at b=0
+        # and is large enough for the adaptive integration error.
+        scale=max(1000.,float(np.median(imposed)),settings.slip_pa)
+        x0=np.array([np.log(settings.initial_k_m2/MICRODARCY_M2),settings.slip_pa/scale])
+        lo=np.array([np.log(settings.min_k_m2/MICRODARCY_M2),settings.min_slip_pa/scale])
+        hi=np.array([np.log(settings.max_k_m2/MICRODARCY_M2),settings.max_slip_pa/scale])
+        def parameters(x):
+            return float(MICRODARCY_M2*np.exp(x[0])),float(np.clip(x[1]*scale,settings.min_slip_pa,settings.max_slip_pa))
+        cached_x=cached_r=None
+        def residual(x):
+            nonlocal cached_x,cached_r
+            if cached_x is not None and np.array_equal(x,cached_x):
+                return cached_r
+            r=evaluate(*parameters(x))
+            cached_x,cached_r=x.copy(),r
+            return r
+        def jacobian(x):
+            base=residual(x)
+            columns=[]
+            for j in range(2):
+                h=min(1e-3,(hi[j]-lo[j])/2)
+                xp=x.copy();xm=x.copy()
+                xp[j]=min(x[j]+h,hi[j]);xm[j]=max(x[j]-h,lo[j])
+                # Centered difference in the interior; one-sided at bounds.
+                rp=base if xp[j]==x[j] else evaluate(*parameters(xp))
+                rm=base if xm[j]==x[j] else evaluate(*parameters(xm))
+                columns.append((rp-rm)/(xp[j]-xm[j]))
+            return np.column_stack(columns)
+        fit=least_squares(residual,x0,bounds=(lo,hi),jac=jacobian,
+            max_nfev=40,ftol=1e-7,xtol=1e-6,gtol=1e-6)
+        k,b=parameters(fit.x)
+        norm=np.linalg.norm(fit.jac,axis=0)
+        cosine=(float(np.clip(np.dot(fit.jac[:,0],fit.jac[:,1])/np.prod(norm),-1,1))
+                if np.all(norm>0) else None)
+        condition=float(np.linalg.cond(fit.jac))
+        slip_diagnostics=dict(slip_fit_mode=VARIABLE_SLIP,
+            fitted_slip_pa=b,initial_slip_pa=settings.slip_pa,
+            slip_bounds_pa=[settings.min_slip_pa,settings.max_slip_pa],
+            joint_fit_version=JOINT_SLIP_VERSION,slip_sensitivity_cosine=cosine,
+            scaled_jacobian_condition=condition if np.isfinite(condition) else None)
+    else:
+        def residual(x):
+            return evaluate(float(np.exp(x[0])),settings.slip_pa)
+        fit=least_squares(residual,[np.log(settings.initial_k_m2)],
+            bounds=([np.log(settings.min_k_m2)],[np.log(settings.max_k_m2)]),
+            diff_step=1e-4,max_nfev=40,ftol=1e-8,xtol=1e-8,gtol=1e-8)
+        k,b=float(np.exp(fit.x[0])),settings.slip_pa
     if not fit.success:
         raise ValueError('Pressure-driven fit did not converge: '+fit.message)
-    k=float(np.exp(fit.x[0]))
-    direct=simulate(trace,settings,k,cancel=cancel)
+    direct=simulate(trace,replace(settings,slip_pa=b) if joint else settings,k,cancel=cancel)
     prediction=direct['evaluate_upstream'](t)
     res=prediction-observed
     warnings=list(trace.warnings)
     warnings.extend([
         ('Downstream' if falling else 'Upstream')+' pressure is imposed, not independently predicted or included in residuals. Sensor must represent the pressure at the core boundary; tubing or valve losses are not modeled.',
         'Gas exchange through imposed boundary: closed Boyle porosity and Dicker–Smits tail analysis are invalid for this entire record. Use independently measured porosity and calibrated dynamic tank volume.',
-        'Fixed b: one transient does not independently identify intrinsic k and gas slip. Pore-pressure changes alter net stress if confinement is constant; no stress-dependence or inertial flow is modeled.',
+        'Pore-pressure changes alter net stress if confinement is constant; no stress-dependence or inertial flow is modeled.',
+        'Joint k and b: a wide pressure range may distinguish the two parameters; validate against independent pulses and raw-boundary matches.' if joint else
+        'Fixed b: one transient with b held fixed does not independently identify intrinsic k and gas slip.',
     ])
     if t[0]>0 and not any('first retained sample' in w for w in warnings):
         warnings.append('Hold first measured boundary pressure back to valve t=0; review sampling delay.')
     if direct['max_inventory_error']>1e-3:
         warnings.append('Open inventory plus cumulative exported inventory deviates by >0.1%; refine grid/tolerances.')
-    if np.any(np.abs(fit.x[0]-np.log([settings.min_k_m2,settings.max_k_m2]))<.02):
+    if np.any(np.abs(np.log(k)-np.log([settings.min_k_m2,settings.max_k_m2]))<.02):
         warnings.append('Permeability reached a search bound; review model adequacy.')
-    if np.ptp(imposed[mask])>3*boundary_sigma:
-        warnings.append('Boundary pressure changes over the fitting interval; measured forcing is used.')
+    if joint:
+        if cosine is None or abs(cosine)>.95 or not np.isfinite(condition) or condition>100:
+            warnings.append('Joint-fit sensitivity: k and b are weakly separated or strongly correlated. '
+                'A small residual is not evidence of unique parameter estimates; use repeated pulses or independent slip information.')
+        if fit.active_mask[1] or min(b-settings.min_slip_pa,settings.max_slip_pa-b)<=.01*min(scale,settings.max_slip_pa-settings.min_slip_pa):
+            warnings.append('Slip factor is at or near a search bound; review bounds and parameter identifiability.')
+    averaged=falling and settings.outlet_average_samples>1
+    processing={'method':'raw'}
+    if averaged:
+        from .falloff import OUTLET_AVERAGING_VERSION
+        delta=imposed-raw_imposed
+        processing=dict(method='block mean',version=OUTLET_AVERAGING_VERSION,
+            samples_per_block=int(settings.outlet_average_samples),
+            preserve_raw_s=float(settings.outlet_preserve_s),
+            rms_difference_pa=float(np.sqrt(np.mean(delta**2))),
+            max_abs_difference_pa=float(np.max(np.abs(delta))),
+            unchanged_initial_samples=int(max(1,np.searchsorted(t,settings.outlet_preserve_s,side='right'))))
+        warnings.append('The imposed outlet was block averaged after the specified initial raw period. '
+            'Compare with the raw-boundary result before reporting; real outlet transients may be attenuated. '
+            'Raw outlet readings and the effective imposed boundary are both retained.')
+    if np.ptp(raw_imposed[mask])>3*boundary_sigma:
+        warnings.append('Recorded boundary pressure changes over the fitting interval; verify that the selected boundary processing preserves physical variations.')
     dynamic='upstream' if falling else 'downstream'
     boundary='downstream' if falling else 'upstream'
-    return dict(method=f'Pressure-driven FDM, fixed-slip {dynamic}-only least squares',
-        experiment_mode=settings.experiment_mode,fdm_backend='Adaptive BDF',thermal_model=settings.thermal_model,
+    return dict(method=f'Pressure-driven FDM, {"joint k and b" if joint else "fixed-slip"} {dynamic}-only least squares',
+        experiment_mode=settings.experiment_mode,fdm_backend=settings.fdm_backend,thermal_model=settings.thermal_model,
         dynamic_side=dynamic,imposed_side=boundary,
         adaptive_diagnostics={key:direct[key] for key in ('engine_version','nfev','njev','nlu','rtol','atol_pa')},
-        fitted_k_m2=k,fitted_k_microdarcy=k/MICRODARCY_M2,fixed_slip_pa=settings.slip_pa,
+        fitted_k_m2=k,fitted_k_microdarcy=k/MICRODARCY_M2,fixed_slip_pa=None if joint else settings.slip_pa,
+        **slip_diagnostics,
         rmse_upstream_pa=float(np.sqrt(np.mean(res[mask]**2))) if falling else None,
         rmse_downstream_pa=None if falling else float(np.sqrt(np.mean(res[mask]**2))),
         normalized_cost=float(fit.cost),evaluations=evaluations,
         time_s=t.tolist(),
         **{f'simulated_{dynamic}_pa':prediction.tolist(),f'imposed_{boundary}_pa':imposed.tolist(),
            f'{dynamic}_residual_pa':_finite_list(res),f'{boundary}_residual_pa':None},
+        boundary_processing=processing,
+        **({f'recorded_{boundary}_pa':raw_imposed.tolist()} if averaged else {}),
         initial_core_pressure_pa=float(initial),
         observed_final_upstream_pa=float(trace.final_upstream_pa),observed_final_downstream_pa=float(trace.final_downstream_pa),
         exported_inventory_pa_m3=float(direct['exported_inventory'][-1]),
@@ -630,6 +737,16 @@ def analysis_fingerprint(project, pulse, settings):
     samples=samples.astype(float)
     sample_hash = sha256(samples.to_json(orient='split',double_precision=10).encode()).hexdigest()
     saved_settings=asdict(settings)
+    if settings.slip_fit_mode==FIXED_SLIP:
+        for key in ('slip_fit_mode','min_slip_pa','max_slip_pa'):
+            saved_settings.pop(key)
+    else:
+        saved_settings['joint_fit_version']=JOINT_SLIP_VERSION
+    # The controls are inert for a closed topology or raw fall-off.
+    # Exclude them so existing saved results retain their exact fingerprints.
+    if settings.experiment_mode!=FALLOFF or settings.outlet_average_samples==1:
+        for key in ('outlet_average_samples','outlet_preserve_s'):
+            saved_settings.pop(key)
     # Preserve the exact pre-existing fingerprint for legacy closed runs.
     if settings.experiment_mode==CLOSED_PULSE and settings.pretest_net_stress_pa==0 and settings.thermal_model==ISOTHERMAL:
         for key in ('experiment_mode','pretest_net_stress_pa','thermal_model','upstream_temperature_key',
@@ -640,8 +757,12 @@ def analysis_fingerprint(project, pulse, settings):
         solver=SOLVER_SHA, sample_hash=sample_hash,
         channels=[asdict(c) for c in snapshot.channels])
     if settings.experiment_mode in DRIVEN_MODES:
-        from .falloff import ENGINE_VERSION,RTOL,ATOL_PA
-        signature['open_outlet_integrator']=dict(version=ENGINE_VERSION,rtol=RTOL,atol_pa=ATOL_PA)
+        from .falloff import solver_metadata
+        signature['open_outlet_integrator']=solver_metadata(
+            'Radau' if settings.fdm_backend=='Adaptive Radau' else 'BDF')
+        if settings.experiment_mode==FALLOFF and settings.outlet_average_samples>1:
+            from .falloff import OUTLET_AVERAGING_VERSION
+            signature['outlet_processing']=OUTLET_AVERAGING_VERSION
     elif settings.fdm_backend=='Adaptive BDF':
         from .adaptive_fdm import ENGINE_VERSION,RTOL,ATOL_PA
         signature['adaptive_integrator']=dict(version=ENGINE_VERSION,rtol=RTOL,atol_pa=ATOL_PA)

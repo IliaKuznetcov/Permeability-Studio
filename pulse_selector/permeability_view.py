@@ -19,9 +19,9 @@ from .pressure_widgets import PressureSpinBox
 from .pressure_display import pressure_text
 from .permeability import (
     AnalysisSettings, MICRODARCY_M2, extract_trace, late_time, history_match,
-    analysis_fingerprint, _finite_list,
+    analysis_fingerprint, _finite_list, falloff_outlet,
     CLOSED_PULSE, PREPRESSURIZED_PULSE,FALLOFF,DRIVEN_MODES,
-    ISOTHERMAL,RECORDED_CONSTANT_CORE,RECORDED_CORE,
+    ISOTHERMAL,RECORDED_CONSTANT_CORE,RECORDED_CORE,FIXED_SLIP,VARIABLE_SLIP,
 )
 
 
@@ -162,12 +162,34 @@ class PermeabilityDialog(QDialog):
             ('downstream_dead_volume_m3','Downstream dead volume DD (cm³)'),
         ],start=10):
             form.insertRow(row,label,self.controls[name])
+        self.controls['slip_fit_mode']=QComboBox()
+        for choice in (FIXED_SLIP,VARIABLE_SLIP):
+            self.controls['slip_fit_mode'].addItem(choice,choice)
+        row=form.getWidgetPosition(self.controls['slip_pa'])[0]
+        form.insertRow(row,'Klinkenberg fitting',self.controls['slip_fit_mode'])
+        self.controls['slip_fit_mode'].setToolTip(
+            'Joint fitting is available for fall-off only. Fit k and b uses the entire selected upstream transient. '
+            'The entered b becomes an initial guess; minimum and maximum b bound the search.')
+        self.controls['min_slip_pa']=number(0,1e5,0,6)
+        self.controls['max_slip_pa']=number(0,1e5,689.4757293168,6)
+        form.insertRow(row+2,'Minimum b (kPa)',self.controls['min_slip_pa'])
+        form.insertRow(row+3,'Maximum b (kPa)',self.controls['max_slip_pa'])
         self.controls['fdm_backend']=QComboBox()
-        for choice in ('Adaptive BDF','Reference explicit'):
+        for choice in ('Adaptive BDF','Adaptive Radau','Reference explicit'):
             self.controls['fdm_backend'].addItem(choice,choice)
         form.insertRow(form.getWidgetPosition(self.controls['cells'])[0],
                        'FDM time integrator',self.controls['fdm_backend'])
-        self.controls['fdm_backend'].setToolTip('Adaptive BDF uses implicit adaptive timesteps for the same spatial FDM equations. Reference explicit retains the original verified Euler solver. Compare time/grid convergence before reporting results.')
+        self.controls['fdm_backend'].setToolTip('Adaptive BDF and Adaptive Radau use implicit adaptive timesteps. Radau is available only for fall-off and uses an analytical Jacobian. Reference explicit retains the original verified Euler solver. Compare time/grid convergence before reporting results.')
+        self.controls['outlet_average_samples']=number(1,1000,1,0,special='Raw (no averaging)')
+        form.insertRow(5,'Outlet averaging (samples)',self.controls['outlet_average_samples'])
+        self.controls['outlet_average_samples'].setToolTip(
+            'Fall-off only. One sample uses the original measured outlet. Larger groups '
+            'are averaged at their mean time and reconstructed linearly; upstream fit data remain raw.')
+        self.controls['outlet_preserve_s']=number(0,1e7,60,2)
+        form.insertRow(6,'Keep initial outlet raw (s)',self.controls['outlet_preserve_s'])
+        self.controls['outlet_preserve_s'].setToolTip(
+            'Time from valve opening before averaging begins. Protect the valve-opening transient; '
+            'review raw and averaged curves and compare raw/averaged fits before reporting.')
         self.controls['thermal_model']=QComboBox()
         for choice in (ISOTHERMAL,RECORDED_CONSTANT_CORE,RECORDED_CORE):
             self.controls['thermal_model'].addItem(choice,choice)
@@ -191,7 +213,7 @@ class PermeabilityDialog(QDialog):
         self.budget_label=form.labelForField(self.controls['max_steps'])
         left.addLayout(form)
         self.pressure_labels={name:form.labelForField(self.controls[name]) for name in
-            ('slip_pa','sigma_up_pa','sigma_down_pa','delta_floor_pa','initial_dead_pressure_pa',
+            ('slip_pa','min_slip_pa','max_slip_pa','sigma_up_pa','sigma_down_pa','delta_floor_pa','initial_dead_pressure_pa',
              'upstream_pressure_correction_pa','downstream_pressure_correction_pa','pretest_net_stress_pa')}
         self.base_pressure_labels={name:label.text() for name,label in self.pressure_labels.items()}
         for name in ('upstream_pressure_correction_pa','downstream_pressure_correction_pa'):
@@ -327,6 +349,7 @@ class PermeabilityDialog(QDialog):
                     values[key] = value
         values['cells'] = int(values['cells'])
         values['max_steps'] = int(values['max_steps'])
+        values['outlet_average_samples'] = int(values['outlet_average_samples'])
         return AnalysisSettings(**values)
 
     def numeric_input_edited(self, key):
@@ -338,6 +361,7 @@ class PermeabilityDialog(QDialog):
         return dict(length_m=1e-3,diameter_m=1e-3,upstream_volume_m3=1e-6,
                     downstream_volume_m3=1e-6,upstream_dead_volume_m3=1e-6,downstream_dead_volume_m3=1e-6,
                     initial_dead_pressure_pa=pressure,viscosity_pa_s=1e-6,slip_pa=pressure,
+                    min_slip_pa=pressure,max_slip_pa=pressure,
                     initial_k_m2=MICRODARCY_M2,min_k_m2=MICRODARCY_M2,max_k_m2=MICRODARCY_M2,
                     sigma_up_pa=pressure,sigma_down_pa=pressure,delta_floor_pa=pressure,
                     pretest_net_stress_pa=pressure,
@@ -423,30 +447,53 @@ class PermeabilityDialog(QDialog):
         falloff=mode==FALLOFF
         driven=mode in DRIVEN_MODES
         reverse=mode==PREPRESSURIZED_PULSE
+        # Keep only the integrators compatible with the selected topology.
+        backend=self.controls['fdm_backend']
+        allowed=('Adaptive BDF','Adaptive Radau') if falloff else (
+            ('Adaptive BDF',) if reverse else ('Adaptive BDF','Reference explicit'))
+        blocked=backend.blockSignals(True)
+        for index in range(backend.count()):
+            backend.model().item(index).setEnabled(backend.itemData(index) in allowed)
+        if backend.currentData() not in allowed:
+            backend.setCurrentIndex(backend.findData('Adaptive BDF'))
+        backend.blockSignals(blocked)
         if driven or reverse:
-            # Make the required topology visible and prevent incompatible combinations.
-            for key,value in [('fdm_backend','Adaptive BDF'),('initial_upstream_mode','Combined storage')]:
-                control=self.controls[key]
-                blocked=control.blockSignals(True)
-                control.setCurrentIndex(control.findData(value))
-                control.blockSignals(blocked)
+            control=self.controls['initial_upstream_mode']
+            blocked=control.blockSignals(True)
+            control.setCurrentIndex(control.findData('Combined storage'))
+            control.blockSignals(blocked)
         if not driven:
             control=self.controls['thermal_model']
             blocked=control.blockSignals(True);control.setCurrentIndex(control.findData(ISOTHERMAL));control.blockSignals(blocked)
-        adaptive=self.controls['fdm_backend'].currentData()=='Adaptive BDF'
-        self.budget_label.setText('Maximum BDF RHS evaluations' if adaptive else 'Maximum FDM steps per solve')
+        adaptive=backend.currentData() in ('Adaptive BDF','Adaptive Radau')
+        integrator=backend.currentData().removeprefix('Adaptive ')
+        self.budget_label.setText(f'Maximum {integrator} RHS evaluations' if adaptive else 'Maximum FDM steps per solve')
         self.controls['safety_factor'].setEnabled(not adaptive and not (self.worker and self.worker.isRunning()))
-        self.controls['safety_factor'].setToolTip('Used only by the reference explicit solver. BDF controls time accuracy with fixed rtol=1e-8 and pressure atol=0.01 Pa.')
+        self.controls['safety_factor'].setToolTip('Used only by the reference explicit solver. Fall-off adaptive tolerances are rtol=1e-6 and pressure atol=0.5 Pa; closed BDF uses rtol=1e-8 and atol=0.01 Pa.')
         isolated=self.controls['initial_upstream_mode'].currentData()=='Isolated tank'
         entered=self.controls['dead_pressure_mode'].currentData()=='Entered absolute pressure'
         busy=self.worker is not None and self.worker.isRunning()
         for key in ('late_start_s','late_end_s','delta_floor_pa'):
             self.controls[key].setEnabled(not driven and not busy)
-        for key in ('fdm_backend','initial_upstream_mode'):
-            self.controls[key].setEnabled(not (driven or reverse) and not busy)
+        backend.setEnabled(not reverse and not busy)
+        self.controls['initial_upstream_mode'].setEnabled(not (driven or reverse) and not busy)
         self.controls['downstream_dead_volume_m3'].setEnabled(reverse and not busy)
         self.controls['downstream_volume_m3'].setEnabled(not falloff and not busy)
         self.controls['upstream_volume_m3'].setEnabled(not busy)
+        slip_mode=self.controls['slip_fit_mode']
+        if not falloff and slip_mode.currentData()!=FIXED_SLIP:
+            blocked=slip_mode.blockSignals(True)
+            slip_mode.setCurrentIndex(slip_mode.findData(FIXED_SLIP))
+            slip_mode.blockSignals(blocked)
+        joint=falloff and slip_mode.currentData()==VARIABLE_SLIP
+        slip_mode.setEnabled(falloff and not busy)
+        for key in ('min_slip_pa','max_slip_pa'):
+            self.controls[key].setEnabled(joint and not busy)
+        self.pressure_labels['slip_pa'].setText(
+            f"{'Initial slip factor b' if joint else 'Fixed slip factor b'} ({self.pressure_unit})")
+        self.controls['outlet_average_samples'].setEnabled(falloff and not busy)
+        self.controls['outlet_preserve_s'].setEnabled(
+            falloff and self.controls['outlet_average_samples'].value()>1 and not busy)
         self.controls['thermal_model'].setEnabled(driven and not busy)
         thermal=self.controls['thermal_model'].currentData()
         for key in ('upstream_temperature_key','downstream_temperature_key'):
@@ -481,6 +528,8 @@ class PermeabilityDialog(QDialog):
         try:
             settings = self.settings()
             trace = extract_trace(self.project,self.pulse,settings,preview=True)
+            averaged_outlet = (falloff_outlet(trace,settings)
+                if falloff and settings.outlet_average_samples>1 else None)
         except ValueError as exc:
             self.status.setText(str(exc))
             self.summary.setPlainText('Preview cannot be drawn:\n'+str(exc))
@@ -489,6 +538,10 @@ class PermeabilityDialog(QDialog):
         for values,color,name in ((trace.upstream_pa,'#35a7ff','Upstream measured'),
                                   (trace.downstream_pa,'#f6b44c','Downstream measured')):
             self.pressure_plot.plot(t,values/PRESSURE_UNITS[self.pressure_unit],pen=pg.mkPen(color,width=1.5),name=name,connect='finite')
+        if averaged_outlet is not None:
+            self.pressure_plot.plot(t,averaged_outlet/PRESSURE_UNITS[self.pressure_unit],
+                pen=pg.mkPen('#55c2aa',width=2,style=Qt.PenStyle.DashLine),
+                name='Downstream imposed (averaged)')
         self.tail_plot.setVisible(not driven)
         if not driven:
             dp = trace.upstream_pa-trace.downstream_pa
@@ -597,15 +650,33 @@ class PermeabilityDialog(QDialog):
                 pen=pg.mkPen(color,width=3,style=Qt.PenStyle.DashLine),name=dynamic.capitalize()+' FDM')
             a=np.array([np.nan if v is None else v for v in result[f'{dynamic}_residual_pa']])
             self.residual_plot.plot(t,a/PRESSURE_UNITS[self.pressure_unit],pen=pg.mkPen(color),name=dynamic.capitalize(),connect='finite')
-            kind='Apparent k (b=0 model)' if result['fixed_slip_pa']==0 else 'Intrinsic k conditional on entered b'
+            joint=result.get('slip_fit_mode')==VARIABLE_SLIP
+            if joint:
+                kind='Jointly fitted intrinsic k'
+                slip_text=(f"Fitted b: {self.pressure_text(result['fitted_slip_pa'])}; "
+                           f"initial b: {self.pressure_text(result['initial_slip_pa'])}")
+            else:
+                kind='Apparent k (b=0 model)' if result['fixed_slip_pa']==0 else 'Intrinsic k conditional on entered b'
+                slip_text=f"Fixed b: {self.pressure_text(result['fixed_slip_pa'])}"
             text=(f"{kind}: {result['fitted_k_microdarcy']:.6g} µD\n"
-                  f"{result['experiment_mode']} • measured {boundary} boundary • Adaptive BDF\n"
+                  f"{result['experiment_mode']} • measured {boundary} boundary • {result.get('fdm_backend','Adaptive BDF')}\n"
                   f"Thermal model: {result['thermal_model']}\n"
-                  f"Fixed b: {self.pressure_text(result['fixed_slip_pa'])}\n"
+                  f"{slip_text}\n"
                   f"{dynamic.capitalize()} RMSE: {self.pressure_text(result[f'rmse_{dynamic}_pa'])}; {boundary} imposed, not fitted\n"
                   f"Initial core and {dynamic}: {self.pressure_text(result['initial_core_pressure_pa'],True)}\n"
                   f"N={self.settings().cells}; steps={result['steps']:,}; "
                   f"inventory + signed boundary gas closure error={result['max_inventory_error']:.3g}\n")
+            if joint:
+                cosine=result.get('slip_sensitivity_cosine')
+                text+=(f"Local sensitivity cosine: {cosine:.4f} (absolute value near 1 means strong overlap)\n"
+                       if cosine is not None else 'Local sensitivity cosine unavailable (insensitive parameter).\n')
+            processing=result.get('boundary_processing',{'method':'raw'})
+            if processing['method']=='block mean':
+                text+=(f"Outlet: {processing['samples_per_block']} samples per block; "
+                       f"initial {processing['preserve_raw_s']:g} s raw. "
+                       f"RMS boundary change: {self.pressure_text(processing['rms_difference_pa'])}\n")
+            else:
+                text+='Outlet: raw measured pressure.\n'
         else:
             t = result['time_s']
             for key,color,name in [('simulated_upstream_pa','#35a7ff','Upstream FDM'),
@@ -657,7 +728,7 @@ class PermeabilityDialog(QDialog):
         layout=QVBoxLayout(dialog)
         browser=QTextBrowser()
         from html import escape
-        lines=['<p>Compare only valid saved FDM fits for the same sample. Use the same b, porosity, gas viscosity, calibrated upstream volume and comparable temperature/effective stress. '
+        lines=['<p>Compare only valid saved FDM fits for the same sample. Compare fitted b separately from fixed b. Use consistent porosity, gas viscosity, calibrated upstream volume and comparable temperature/effective stress. '
                'A prescribed pressure trace is a boundary, not an independent prediction.</p>',
                '<table border="1" cellspacing="0" cellpadding="5"><tr><th>Test</th><th>Mode</th><th>k (µD)</th><th>b ('+self.pressure_unit+')</th><th>φ (%)</th><th>Pre-test net stress</th><th>Upstream RMSE</th><th>Downstream RMSE</th></tr>']
         count=0
@@ -670,7 +741,9 @@ class PermeabilityDialog(QDialog):
                 if entry['fingerprint']!=analysis_fingerprint(self.project,pulse,s):continue
                 result=entry['result']
                 values=(pulse.label,s.experiment_mode,f"{result['fitted_k_microdarcy']:.6g}",
-                        self.pressure_text(s.slip_pa),f'{100*s.porosity:.4g}',
+                        (self.pressure_text(result['fitted_slip_pa'])+' (fitted)'
+                         if result.get('slip_fit_mode')==VARIABLE_SLIP else self.pressure_text(s.slip_pa)+' (fixed)'),
+                        f'{100*s.porosity:.4g}',
                         self.pressure_text(s.pretest_net_stress_pa) if s.pretest_net_stress_pa else 'Unknown',
                         self.pressure_text(result['rmse_upstream_pa']) if result['rmse_upstream_pa'] is not None else 'Imposed',
                         self.pressure_text(result['rmse_downstream_pa']) if result['rmse_downstream_pa'] is not None else 'Imposed')

@@ -53,6 +53,24 @@ are sealed. Use only the small-differential late-time interval.
 4. Fit upstream pressure only. The downstream volume is not used by this
    boundary condition.
 
+### Optional outlet boundary averaging
+
+The **Outlet averaging (samples)** input defaults to **Raw (no averaging)**.
+A setting of 10 averages blocks of ten consecutive outlet samples at
+their mean times and linearly reconstructs those pressure values at the
+original timestamps. **Keep initial outlet raw (s)** defaults to 60 s;
+all samples through that time (and at least the first sample) remain raw.
+The final block mean is held to the last recorded time. The sample count
+is not a time window when sampling is irregular.
+
+This may reduce numerical work caused by high-frequency outlet sensor
+noise. It is not a clipping rule, and should not suppress genuine outlet
+transients. The upstream pressure and residual observations are unchanged.
+The preview shows measured and averaged-imposed downstream pressure.
+Export records the boundary processing settings, RMS and maximum pressure
+changes, original measured outlet and actual imposed pressure. Compare
+against raw-boundary fits on each sample before using averaging in a report.
+
 The downstream pressure transducer must represent outlet face pressure.
 An outlet restriction, valve loss, or pressure gradient between sensor
 and core face can bias the inferred permeability. The real outlet need
@@ -61,7 +79,16 @@ absolute pressure and measured local barometric pressure for gauge data.
 
 ## Temperature and physical model
 
-Atmospheric fall-off uses an implicit BDF finite-volume solver. Each
+Atmospheric fall-off uses an implicit finite-volume solver. In the
+**FDM time integrator** selector, choose **Adaptive BDF** (the existing
+reference implementation) or **Adaptive Radau**. Radau uses an analytical
+pressure/concentration Jacobian and a faster, algebraically equivalent
+isothermal right-hand side; measured outlet pressure, conservation, grid,
+temperature correction and fixed-slip physics are unchanged. Both fall-off
+integrators use rtol=1e-6 and an absolute pressure tolerance of 0.5 Pa.
+Radau is not used for sealed pulse-decay. The selected backend is saved
+in the analysis settings and result, so switching requires a new match.
+Each
 of N core cells carries the full cell pore volume; the dynamic tank is a
 separate rigid storage volume. The imposed boundary is one end of the core.
 The gas is ideal with constant viscosity and Klinkenberg coefficient b:
@@ -142,3 +169,24 @@ limit, independent linearized drainage eigenvalue, legacy closed-pulse
 equivalence and rejection of invalid boundaries/regressions. Validate
 against actual pressure and temperature logs before releasing a reference
 sample or a production executable.
+
+### Optional joint Klinkenberg fit (atmospheric fall-off)
+
+The default **Fixed b** workflow remains unchanged. Choose **Fit k and b**
+to estimate intrinsic permeability and nonnegative slip factor from the
+selected upstream pressure transient. The b input becomes an initial
+guess, with user-defined minimum and maximum in the current pressure unit.
+The forward model and measured-outlet boundary do not change. Nonlinear
+least squares uses log-scaled intrinsic permeability and a pressure-scaled
+b, with a bounded finite-difference sensitivity matrix. Effective apparent
+permeability varies with absolute pressure as k_app(p) = k_inf (1 + b/p).
+
+A broad pressure range helps separate k_inf and b; a late-time interval alone
+typically constrains only their combination. A near-unity absolute sensitivity
+cosine (or ill-conditioned scaled Jacobian) triggers a warning. This is a
+local sensitivity indicator, not a confidence interval or proof of uniqueness.
+In a constant-overburden experiment the changing effective stress may
+also change permeability. Review residuals, bounds, repeats, stress conditions,
+and matches against the raw outlet before reporting joint estimates.
+The export contains the fitted slip, initial slip, bounds, sensitivity diagnostics
+and the solver settings; legacy fixed-slip records remain valid.
