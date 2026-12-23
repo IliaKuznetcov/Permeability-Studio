@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-echo Building Permeability Studio v1.0.0 for Windows...
+echo Building Permeability Studio v1.1.0 for Windows...
 if not exist ".venv-build\Scripts\python.exe" (
     where py >nul 2>nul
     if errorlevel 1 (

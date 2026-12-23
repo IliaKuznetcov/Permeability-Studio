@@ -1,8 +1,8 @@
 # Permeability Studio
 
-**Version 1.0.0 — first public source release**
+**Version 1.1.0 — atmospheric fall-off and expanded pulse-decay analysis**
 
-Permeability Studio is a Python/PySide6 desktop application for processing gas pulse-decay experiments, calibrating gas-accessible volumes, and estimating permeability and porosity. The source release is based on an internally developed and tested application previously designated 4.5.2; the public version number starts at 1.0.0. Historical numerical methods and saved-session schemas are preserved.
+Permeability Studio is a Python/PySide6 desktop application for processing gas pulse-decay experiments, calibrating gas-accessible volumes, and estimating permeability and porosity. The original public release was based on an internally developed and tested application previously designated 4.5.2. Historical numerical methods and saved-session schemas are preserved.
 
 ## Features
 
@@ -11,6 +11,9 @@ Permeability Studio is a Python/PySide6 desktop application for processing gas p
 - Compute pulse-decay permeability with late-time analysis and finite-difference forward/history-matching models (reference explicit and adaptive BDF integration).
 - Estimate gas-accessible porosity from gas balance and review multiple pulses with Klinkenberg regression.
 - Analyze pre-pressurized downstream-generated closed pulses and atmospheric fall-off (measured outlet pressure, optional recorded-temperature correction), with a same-sample cross-validation table.
+- Accelerate atmospheric fall-off history matching using adaptive Radau or BDF integration and optional outlet-pressure averaging.
+- Estimate intrinsic permeability and Klinkenberg slip jointly from nonlinear fall-off data; review parameter sensitivity and identifiability warnings.
+- Cross-check fall-off estimates using a finite-storage analytical tail and nonlinear quasi-steady analytical fit; each has distinct assumptions and limitations.
 - Inspect plots, model fits, and export analysis/session results.
 
 ## Requirements

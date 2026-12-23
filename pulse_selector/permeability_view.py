@@ -19,9 +19,14 @@ from .pressure_widgets import PressureSpinBox
 from .pressure_display import pressure_text
 from .permeability import (
     AnalysisSettings, MICRODARCY_M2, extract_trace, late_time, history_match,
-    analysis_fingerprint, _finite_list, falloff_outlet,
-    CLOSED_PULSE, PREPRESSURIZED_PULSE,FALLOFF,DRIVEN_MODES,
+    _finite_list, falloff_outlet,
+    CLOSED_PULSE, PREPRESSURIZED_PULSE,FALLOFF,DRIVEN_MODES,TIME_TOLERANCE_S,
     ISOTHERMAL,RECORDED_CONSTANT_CORE,RECORDED_CORE,FIXED_SLIP,VARIABLE_SLIP,
+)
+
+from .falloff_analytical import (
+    TAIL_METHOD, QS_METHOD, method_fingerprint,
+    fit_falloff_tail, fit_falloff_quasi_steady,
 )
 
 
@@ -39,6 +44,11 @@ class AnalysisWorker(QThread):
         try:
             if self.method == 'late':
                 result = late_time(self.trace, self.settings)
+            elif self.method == TAIL_METHOD:
+                result = fit_falloff_tail(self.trace, self.settings)
+            elif self.method == QS_METHOD:
+                result = fit_falloff_quasi_steady(self.trace, self.settings,
+                    cancel=self.cancel,progress=self.progress.emit)
             else:
                 result = history_match(self.trace, self.settings, cancel=self.cancel,
                                        progress=self.progress.emit)
@@ -249,6 +259,9 @@ class PermeabilityDialog(QDialog):
         self.porosity_button = QPushButton('Boyle porosity…')
         self.porosity_button.clicked.connect(self.estimate_porosity)
         self.late_button = QPushButton('Late-time estimate')
+        self.analytical_button = QPushButton('Analytical fit')
+        self.analytical_button.setToolTip('Nonlinear isothermal fall-off to a constant outlet, neglecting core gas storage. Uses the history fit interval and selected fixed or joint slip mode.')
+        self.analytical_button.clicked.connect(lambda: self.start(QS_METHOD))
         self.fit_button = QPushButton('FDM history match')
         self.fit_button.setToolTip('Fit permeability with the entered slip factor b held fixed.')
         self.export_button = QPushButton('Export result…')
@@ -258,13 +271,13 @@ class PermeabilityDialog(QDialog):
         self.compare_button.clicked.connect(self.compare_tests)
         self.cancel_button = QPushButton('Cancel calculation')
         self.cancel_button.setEnabled(False)
-        self.late_button.clicked.connect(lambda: self.start('late'))
+        self.late_button.clicked.connect(lambda: self.start(TAIL_METHOD if self.controls['experiment_mode'].currentData()==FALLOFF else 'late'))
         self.fit_button.clicked.connect(lambda: self.start('fdm'))
         self.export_button.clicked.connect(self.export_result)
         self.klinkenberg_button.clicked.connect(self.klinkenberg)
         self.cancel_button.clicked.connect(self.cancel)
         actions = QHBoxLayout()
-        for button in (self.porosity_button,self.late_button,self.fit_button,self.export_button,self.klinkenberg_button,self.compare_button,self.cancel_button):
+        for button in (self.porosity_button,self.late_button,self.analytical_button,self.fit_button,self.export_button,self.klinkenberg_button,self.compare_button,self.cancel_button):
             actions.addWidget(button)
         left.addStretch()
         split.addWidget(scroll)
@@ -318,12 +331,12 @@ class PermeabilityDialog(QDialog):
         controller.view.barometric.valueChanged.connect(self.recording_setup_changed)
         self.set_pressure_unit(controller.main.model.pressure_display_unit)
         stored = self.project.analysis_results.get(pulse.uid, {})
-        for method in ('fdm','late'):
+        for method in ('fdm',QS_METHOD,TAIL_METHOD,'late'):
             record = stored.get(method)
             if record:
                 try:
                     settings = self.settings()
-                    if record['fingerprint'] == analysis_fingerprint(self.project,pulse,settings):
+                    if record['fingerprint'] == method_fingerprint(self.project,pulse,settings,method):
                         self.display(method,record['result'])
                         break
                 except (ValueError, KeyError):
@@ -442,7 +455,7 @@ class PermeabilityDialog(QDialog):
         self.summary.setPlainText('Inputs changed. Run the calculation to obtain a result for these inputs.')
         self.redraw()
 
-    def redraw(self):
+    def redraw(self,show_averaging=True):
         mode=self.controls['experiment_mode'].currentData()
         falloff=mode==FALLOFF
         driven=mode in DRIVEN_MODES
@@ -473,8 +486,9 @@ class PermeabilityDialog(QDialog):
         isolated=self.controls['initial_upstream_mode'].currentData()=='Isolated tank'
         entered=self.controls['dead_pressure_mode'].currentData()=='Entered absolute pressure'
         busy=self.worker is not None and self.worker.isRunning()
+        analytical_available=falloff and self.controls['thermal_model'].currentData()==ISOTHERMAL
         for key in ('late_start_s','late_end_s','delta_floor_pa'):
-            self.controls[key].setEnabled(not driven and not busy)
+            self.controls[key].setEnabled((not driven or analytical_available) and not busy)
         backend.setEnabled(not reverse and not busy)
         self.controls['initial_upstream_mode'].setEnabled(not (driven or reverse) and not busy)
         self.controls['downstream_dead_volume_m3'].setEnabled(reverse and not busy)
@@ -500,7 +514,13 @@ class PermeabilityDialog(QDialog):
             self.controls[key].setEnabled(driven and thermal!=ISOTHERMAL and not busy)
         self.controls['core_temperature_key'].setEnabled(driven and thermal==RECORDED_CORE and not busy)
         self.controls['core_temperature_c'].setEnabled(driven and thermal==RECORDED_CONSTANT_CORE and not busy)
-        self.late_button.setEnabled(not driven and not busy)
+        self.late_button.setText('Analytical tail' if falloff else 'Late-time estimate')
+        self.late_button.setToolTip('Finite-core-storage first eigenmode, linearized about the constant outlet. Estimates apparent k at outlet pressure; intrinsic k requires a fixed b.' if falloff else 'Closed-system Dicker-Smits / Brace tail estimate.')
+        self.late_button.setEnabled((not driven or analytical_available) and not busy)
+        self.analytical_button.setVisible(falloff)
+        self.analytical_button.setEnabled(analytical_available and not busy)
+        self.fit_button.setToolTip('Full numerical history match using the selected slip fitting mode.')
+        self.residual_plot.setTitle('FDM residuals: simulated - measured')
         self.porosity_button.setEnabled(not driven and not busy)
         self.controls['upstream_dead_volume_m3'].setEnabled(isolated and not busy)
         self.controls['dead_pressure_mode'].setEnabled(isolated and not busy)
@@ -529,7 +549,7 @@ class PermeabilityDialog(QDialog):
             settings = self.settings()
             trace = extract_trace(self.project,self.pulse,settings,preview=True)
             averaged_outlet = (falloff_outlet(trace,settings)
-                if falloff and settings.outlet_average_samples>1 else None)
+                if show_averaging and falloff and settings.outlet_average_samples>1 else None)
         except ValueError as exc:
             self.status.setText(str(exc))
             self.summary.setPlainText('Preview cannot be drawn:\n'+str(exc))
@@ -542,21 +562,37 @@ class PermeabilityDialog(QDialog):
             self.pressure_plot.plot(t,averaged_outlet/PRESSURE_UNITS[self.pressure_unit],
                 pen=pg.mkPen('#55c2aa',width=2,style=Qt.PenStyle.DashLine),
                 name='Downstream imposed (averaged)')
-        self.tail_plot.setVisible(not driven)
-        if not driven:
-            dp = trace.upstream_pa-trace.downstream_pa
-            mask = np.isfinite(dp)&(dp>0)
-            self.tail_plot.plot(t[mask],np.log(dp[mask]/(trace.initial_upstream_pa-trace.initial_downstream_pa)),
-                                pen=pg.mkPen('#bca7ff'),name='Measured log difference')
-            self.tail_region = pg.LinearRegionItem((settings.late_start_s,settings.late_end_s),
-                                                  brush=(100,180,100,45),bounds=(0,float(t[-1])))
+        self.tail_plot.setVisible(not driven or analytical_available)
+        if not driven or analytical_available:
+            if analytical_available:
+                selected=(t>=settings.late_start_s-TIME_TOLERANCE_S)&(t<=settings.late_end_s+TIME_TOLERANCE_S)
+                outlet=trace.downstream_pa[selected]
+                pd=float(np.mean(outlet)) if len(outlet) and np.isfinite(outlet).all() else np.nan
+                dp=trace.upstream_pa-pd
+                normalization=trace.initial_upstream_pa-pd
+                self.tail_plot.setTitle('Fall-off analytical tail: constant outlet over the shaded interval')
+                self.tail_plot.setLabel('left','ln((Pu - Pout) / initial excess)')
+                label='Measured upstream excess (constant tail outlet)'
+            else:
+                dp=trace.upstream_pa-trace.downstream_pa
+                normalization=trace.initial_upstream_pa-trace.initial_downstream_pa
+                self.tail_plot.setTitle('Drag the shaded interval to choose the late-time tail')
+                self.tail_plot.setLabel('left','ln(ΔP / initial ΔP)')
+                label='Measured log difference'
+            mask=np.isfinite(dp)&(dp>0)
+            if np.isfinite(normalization) and normalization>0:
+                self.tail_plot.plot(t[mask],np.log(dp[mask]/normalization),
+                    pen=pg.mkPen('#bca7ff'),name=label)
+            self.tail_region=pg.LinearRegionItem((settings.late_start_s,settings.late_end_s),
+                brush=(100,180,100,45),bounds=(0,float(t[-1])))
             self.tail_plot.addItem(self.tail_region)
             self.tail_region.sigRegionChangeFinished.connect(self.region_changed)
         fit_region = pg.LinearRegionItem((settings.fit_start_s,settings.fit_end_s),
                                          movable=False,brush=(100,150,200,25))
         self.pressure_plot.addItem(fit_region)
         self.residual_plot.addItem(pg.InfiniteLine(pos=0,angle=0,pen=pg.mkPen('#999')))
-        self.status.setText('Shaded interval = dynamic-tank FDM observations; opposite measured pressure drives the simulation from valve t=0.'
+        self.status.setText('Shaded pressure interval = numerical or quasi-steady analytical fit; semilog interval = analytical finite-storage tail. FDM always starts at valve t=0.' if analytical_available else
+            'Shaded interval = dynamic-tank FDM observations; opposite measured pressure drives the simulation from valve t=0.'
             if driven else 'Shaded pressure interval = FDM observations; shaded semilog interval = late-time fit. FDM always starts at valve t=0.')
         if trace.pressure_error:
             self.status.setText('Preview only — '+trace.pressure_error)
@@ -582,7 +618,7 @@ class PermeabilityDialog(QDialog):
             QMessageBox.warning(self,'Cannot analyze pulse',str(exc))
             return
         self.running_settings = settings
-        self.running_fingerprint = analysis_fingerprint(self.project,self.pulse,settings)
+        self.running_fingerprint = method_fingerprint(self.project,self.pulse,settings,method)
         self.pending_result = None
         self.running_method = method
         self.set_busy(True)
@@ -598,7 +634,7 @@ class PermeabilityDialog(QDialog):
         for c in self.controls.values():
             c.setEnabled(not busy)
         self.controls['safety_factor'].setEnabled(not busy and self.controls['fdm_backend'].currentData()=='Reference explicit')
-        for button in (self.porosity_button,self.late_button,self.fit_button,self.export_button,self.klinkenberg_button,self.compare_button,self.volume_button):
+        for button in (self.porosity_button,self.late_button,self.analytical_button,self.fit_button,self.export_button,self.klinkenberg_button,self.compare_button,self.volume_button):
             button.setEnabled(not busy)
         self.confirm.setEnabled(not busy)
         self.recording_basis.setEnabled(not busy);self.barometric.setEnabled(not busy)
@@ -631,8 +667,10 @@ class PermeabilityDialog(QDialog):
         self.worker = None
 
     def display(self,method,result):
-        self.redraw()
-        self.result = (method,result,analysis_fingerprint(self.project,self.pulse,self.settings()))
+        self.redraw(show_averaging=method not in (TAIL_METHOD,QS_METHOD))
+        self.result = (method,result,method_fingerprint(self.project,self.pulse,self.settings(),method))
+        if method in ('fdm',QS_METHOD) and result.get('experiment_mode')==FALLOFF:
+            self.tail_plot.setVisible(False)
         if method == 'late':
             self.tail_plot.plot(result['time_s'],result['predicted_log_delta'],
                                 pen=pg.mkPen('#ff6868',width=3),name='Late-time regression')
@@ -642,6 +680,45 @@ class PermeabilityDialog(QDialog):
                     f"n={result['samples']}; mean pressure={self.pressure_text(result['mean_absolute_pa'],True)}\n"
                     f"First eigenvalue: {result['theta_1']:.6g}; storage factor: {result['storage_factor']:.6g}\n"
                     'This is apparent gas permeability; intrinsic k needs slip correction across pressures.\n')
+        elif method in (TAIL_METHOD,QS_METHOD):
+            unit=PRESSURE_UNITS[self.pressure_unit]
+            t=result['time_s']
+            label='Finite-storage tail' if method==TAIL_METHOD else 'Quasi-steady analytical'
+            self.pressure_plot.plot(t,np.array(result['simulated_upstream_pa'])/unit,
+                pen=pg.mkPen('#55c2aa',width=3,style=Qt.PenStyle.DashLine),name=label)
+            self.pressure_plot.plot(t,np.full(len(t),result['outlet_reference_pa']/unit),
+                pen=pg.mkPen('#f6b44c',width=2,style=Qt.PenStyle.DashLine),name='Constant analytical outlet')
+            self.residual_plot.setTitle('Analytical residuals: predicted - measured')
+            self.residual_plot.plot(t,np.array(result['upstream_residual_pa'])/unit,
+                pen=pg.mkPen('#55c2aa'),name=label)
+            outlet_text=(f"Constant outlet: {self.pressure_text(result['outlet_reference_pa'],True)}; "
+                         f"measured outlet SD: {self.pressure_text(result['outlet_std_pa'])}\n")
+            if method==TAIL_METHOD:
+                self.tail_plot.plot(t,result['predicted_log_delta'],pen=pg.mkPen('#ff6868',width=3),name='First-mode regression')
+                text=(f"Finite-storage analytical tail — apparent k at outlet: {result['k_apparent_microdarcy']:.6g} µD\n"
+                      f"Negligible-storage tail: {result['negligible_storage_microdarcy']:.6g} µD\n")
+                if result['conditional_intrinsic_microdarcy'] is not None:
+                    text+=(f"Conditional intrinsic k: {result['conditional_intrinsic_microdarcy']:.6g} µD; "
+                           f"fixed b: {self.pressure_text(result['fixed_slip_pa'])}\n")
+                else:
+                    text+='Intrinsic k and b cannot be separated from this tail.\n'
+                text+=(f"R²: {result['r_squared']:.6g}; slope: {result['slope_per_s']:.6g} s⁻¹; "
+                       f"q₁={result['theta_1']:.6g}; storage factor={result['storage_factor']:.6g}\n"
+                       f"Maximum ΔP/(Pout+b): {100*result['max_relative_excess']:.3g}%; samples: {result['samples']}\n")
+            else:
+                joint=result['slip_fit_mode']==VARIABLE_SLIP
+                b=result['fitted_slip_pa'] if joint else result['fixed_slip_pa']
+                kind='Jointly fitted intrinsic k' if joint else ('Apparent k (b=0 model)' if b==0 else 'Intrinsic k conditional on entered b')
+                text=(f"Quasi-steady analytical fall-off — {kind}: {result['fitted_k_microdarcy']:.6g} µD\n"
+                      f"{'Fitted' if joint else 'Fixed'} b: {self.pressure_text(b)}; "
+                      f"k_app at outlet: {result['apparent_at_outlet_microdarcy']:.6g} µD\n"
+                      f"Initial condition: {result['initial_condition_source']} at {result['initial_condition_time_s']:.6g} s; "
+                      f"{self.pressure_text(result['initial_condition_pressure_pa'],True)}\n")
+                cosine=result['slip_sensitivity_cosine']
+                if joint and cosine is not None:
+                    text+=f"Local sensitivity cosine: {cosine:.4f}\n"
+            text+=(outlet_text+f"Pore/upstream volume ratio: {result['storage_ratio']:.6g}\n"
+                f"Upstream RMSE: {self.pressure_text(result['rmse_upstream_pa'])}; outlet not fitted\n")
         elif result.get('experiment_mode') in DRIVEN_MODES:
             t=result['time_s']
             dynamic=result['dynamic_side'];boundary=result['imposed_side']
@@ -728,30 +805,41 @@ class PermeabilityDialog(QDialog):
         layout=QVBoxLayout(dialog)
         browser=QTextBrowser()
         from html import escape
-        lines=['<p>Compare only valid saved FDM fits for the same sample. Compare fitted b separately from fixed b. Use consistent porosity, gas viscosity, calibrated upstream volume and comparable temperature/effective stress. '
-               'A prescribed pressure trace is a boundary, not an independent prediction.</p>',
-               '<table border="1" cellspacing="0" cellpadding="5"><tr><th>Test</th><th>Mode</th><th>k (µD)</th><th>b ('+self.pressure_unit+')</th><th>φ (%)</th><th>Pre-test net stress</th><th>Upstream RMSE</th><th>Downstream RMSE</th></tr>']
+        lines=['<p>Valid saved numerical and fall-off analytical results for this sample. Compare like-for-like intrinsic or apparent estimates, slip treatments, analysis intervals and effective stress. '
+               'The analytical tail and quasi-steady approximations are not full transient matches; outlet pressure is not independently predicted.</p>',
+               '<table border="1" cellspacing="0" cellpadding="5"><tr><th>Test</th><th>Mode / method</th><th>k (µD)</th><th>b ('+self.pressure_unit+')</th><th>φ (%)</th><th>Pre-test net stress</th><th>Upstream RMSE</th><th>Downstream RMSE</th></tr>']
         count=0
         for pulse in self.project.pulses:
             if pulse.sample_id.strip()!=sample:continue
-            entry=self.project.analysis_results.get(pulse.uid,{}).get('fdm')
-            if not entry:continue
-            try:
-                s=AnalysisSettings(**entry['settings'])
-                if entry['fingerprint']!=analysis_fingerprint(self.project,pulse,s):continue
-                result=entry['result']
-                values=(pulse.label,s.experiment_mode,f"{result['fitted_k_microdarcy']:.6g}",
-                        (self.pressure_text(result['fitted_slip_pa'])+' (fitted)'
-                         if result.get('slip_fit_mode')==VARIABLE_SLIP else self.pressure_text(s.slip_pa)+' (fixed)'),
-                        f'{100*s.porosity:.4g}',
-                        self.pressure_text(s.pretest_net_stress_pa) if s.pretest_net_stress_pa else 'Unknown',
-                        self.pressure_text(result['rmse_upstream_pa']) if result['rmse_upstream_pa'] is not None else 'Imposed',
-                        self.pressure_text(result['rmse_downstream_pa']) if result['rmse_downstream_pa'] is not None else 'Imposed')
-                lines.append('<tr>'+''.join('<td>'+escape(v)+'</td>' for v in values)+'</tr>')
-                count+=1
-            except (KeyError,ValueError,TypeError):continue
+            for method in ('fdm',QS_METHOD,TAIL_METHOD):
+                entry=self.project.analysis_results.get(pulse.uid,{}).get(method)
+                if not entry:continue
+                try:
+                    s=AnalysisSettings(**entry['settings'])
+                    if entry['fingerprint']!=method_fingerprint(self.project,pulse,s,method):continue
+                    result=entry['result']
+                    if method==TAIL_METHOD:
+                        kinf=result['conditional_intrinsic_microdarcy']
+                        ktext=(f"{result['k_apparent_microdarcy']:.6g} apparent @ outlet" if kinf is None else
+                               f"{kinf:.6g} conditional intrinsic; {result['k_apparent_microdarcy']:.6g} apparent @ outlet")
+                        btext='Not identified' if result['fixed_slip_pa'] is None else self.pressure_text(result['fixed_slip_pa'])+' (fixed)'
+                        method_label='finite-storage tail'
+                    else:
+                        joint=result.get('slip_fit_mode')==VARIABLE_SLIP
+                        b=result['fitted_slip_pa'] if joint else s.slip_pa
+                        ktext=f"{result['fitted_k_microdarcy']:.6g} "+('apparent (b=0)' if not joint and b==0 else 'intrinsic')
+                        btext=self.pressure_text(b)+(' (fitted)' if joint else ' (fixed)')
+                        method_label='quasi-steady analytical' if method==QS_METHOD else 'FDM'
+                    values=(pulse.label,s.experiment_mode+' / '+method_label,ktext,btext,
+                            f'{100*s.porosity:.4g}',
+                            self.pressure_text(s.pretest_net_stress_pa) if s.pretest_net_stress_pa else 'Unknown',
+                            self.pressure_text(result['rmse_upstream_pa']) if result['rmse_upstream_pa'] is not None else 'Imposed',
+                            self.pressure_text(result['rmse_downstream_pa']) if result['rmse_downstream_pa'] is not None else 'Imposed')
+                    lines.append('<tr>'+''.join('<td>'+escape(v)+'</td>' for v in values)+'</tr>')
+                    count+=1
+                except (KeyError,ValueError,TypeError):continue
         lines.append('</table>')
-        if not count:lines.append('<p>No valid saved FDM results for this sample yet.</p>')
+        if not count:lines.append('<p>No valid saved numerical or analytical results for this sample yet.</p>')
         browser.setHtml(''.join(lines))
         layout.addWidget(browser)
         close=QPushButton('Close');close.clicked.connect(dialog.accept);layout.addWidget(close)
@@ -781,7 +869,7 @@ class PermeabilityDialog(QDialog):
             return
         method,result,fingerprint = self.result
         settings = self.settings()
-        if fingerprint != analysis_fingerprint(self.project,self.pulse,settings):
+        if fingerprint != method_fingerprint(self.project,self.pulse,settings,method):
             QMessageBox.warning(self,'Result is stale','Inputs changed. Recalculate before exporting.')
             return
         filename,_ = QFileDialog.getSaveFileName(self,'Export permeability result','permeability_result.json','JSON (*.json)')

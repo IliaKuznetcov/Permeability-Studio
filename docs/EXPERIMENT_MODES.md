@@ -133,8 +133,10 @@ the tracked gas inventory exchanges mass at the measured boundary.
 
 Fit k with a common fixed b (e.g. the independently estimated Klinkenberg
 coefficient from comparable closed pulses), and use **Compare tests…** for
-the same Sample ID. It displays the saved valid FDM estimates, porosity,
-slip, nominal pre-test net stress, and channel-specific RMSE. An imposed
+the same Sample ID. It displays saved valid FDM and fall-off analytical estimates, porosity,
+slip, nominal pre-test net stress, and channel-specific RMSE. The analytical
+tail identifies apparent permeability at the outlet, not an independent
+intrinsic k and b pair. An imposed
 channel is explicitly labeled, not assigned a misleading zero residual.
 The optional pre-test net stress is metadata; it does not modify k.
 
@@ -190,3 +192,95 @@ also change permeability. Review residuals, bounds, repeats, stress conditions,
 and matches against the raw outlet before reporting joint estimates.
 The export contains the fitted slip, initial slip, bounds, sensitivity diagnostics
 and the solver settings; legacy fixed-slip records remain valid.
+
+## Analytical fall-off models (constant outlet, isothermal)
+
+These are independent limiting models, not exact solutions of the full
+nonlinear PDE with finite core storage and a measured time-dependent outlet.
+Use absolute pressures and the calibrated connected upstream volume Vu.
+Both methods use a constant outlet pressure Po equal to the arithmetic mean
+of the **raw** downstream observations within the selected interval. Outlet
+averaging is only used by the numerical solver. The outlet is not fitted.
+The thermal-correction modes require the full numerical solver.
+
+### Finite-storage analytical tail (open-outlet analogue of Dicker-Smits)
+
+For intrinsic permeability k, constant Klinkenberg b, porosity phi, gas
+viscosity mu, core area A, length L, and uniform temperature, mass conservation
+and gas Darcy flow give:
+
+    phi * dP/dt = (k/mu) * d/dx[(P+b) * dP/dx]
+
+Initial state: P(x,0) = Pu(0) = initial equilibrated pressure.
+Boundary conditions: P(0,t) = Pu(t), P(L,t) = Po, and
+
+    Vu * dPu/dt = (k*A/mu) * (Pu+b) * dP/dx at x=0.
+
+This is not a closed two-tank experiment. There is no downstream storage
+equation. Let u = P - Po and assume |u|/(Po+b) << 1, so that
+
+    du/dt = D * d²u/dx²,   D = k*(Po+b)/(phi*mu)
+
+The boundary tank has Vu*du(0,t)/dt = A*phi*D*du/dx at x=0;
+the outlet has u(L,t) = 0. For the separated first eigenmode
+u(x,t) = C*sin(q*(1-x/L))*exp(-lambda*t), the dynamic tank boundary
+gives the characteristic equation
+
+    q*tan(q) = a,    a = Vp/Vu = phi*A*L/Vu,
+    0 < q < pi/2,   lambda = D*q²/L².
+
+The first mode dominates sufficiently late, so
+
+    ln((Pu-Po)/(Pu(0)-Po)) = C0 - lambda*t
+    k_app(Po) = lambda*phi*mu*L²/(Po*q²)
+    k_intrinsic = k_app(Po)/(1+b/Po)     [only when b is fixed independently]
+    storage factor = q²/a
+    k_app, negligible storage = k_app(Po)*q²/a.
+
+Choose **Analytical tail** and adjust **Tail start/end** to select the straight
+semilog interval after higher modes decay. The regression intercept is free:
+the first-mode amplitude is not the initial pressure excess. The software
+excludes missing and below-floor excess pressures (maximum of entered floor,
+three times combined sensor noise and three times the outlet standard
+deviation), and warns for curvature, excessive relative pressure excess,
+or drifting outlet conditions. A high R² alone is not sufficient, especially
+when the final pressure difference approaches sensor offset/noise.
+With **Fit k and b** selected the result reports only apparent k at Po;
+a single eigenvalue cannot separately identify intrinsic k and b.
+The result is stored independently of closed-system Dicker-Smits fits
+and is excluded from the closed-pulse Klinkenberg regression.
+
+### Nonlinear quasi-steady analytical fit (large pressure range)
+
+If core gas accumulation is negligible, integration of the steady
+Darcy-Klinkenberg mass-flux law through the core gives the tank equation
+
+    dPu/dt = -k*A/(2*mu*L*Vu) * [(Pu+b)^2 - (Po+b)^2].
+
+For constant Po and initial Pu(t0) = P0, define
+
+    z0 = (P0-Po)/(P0+Po+2*b)
+    lambda0 = k*A*(Po+b)/(mu*L*Vu)
+    z(t) = z0*exp[-lambda0*(t-t0)]
+    Pu(t) = Po + 2*(Po+b)*z(t)/(1-z(t)).
+
+Choose **Analytical fit** to fit the measured upstream pressure over the
+history-fit interval with this closed-form expression. Choose Fixed b or
+Fit k and b with the same bounded k and b inputs used by numerical matching.
+The pre-opening plateau is the initial condition for a valve-zero fit.
+If the interval begins later, the first retained upstream observation
+anchors the curve; the model does not extrapolate through excluded data.
+
+The expression retains nonlinear gas compressibility and slip but assumes
+an instantaneous steady core pressure profile. It neglects pore storage;
+the software flags Vp/Vu above 5% as a review heuristic, not a rigorous
+accuracy guarantee. The analytical tail includes finite core storage but
+requires small pressure excess instead. Joint quasi-steady fitting can
+be sensitive to k/b correlation and model error; an apparently excellent
+curve match may give biased parameters. Compare both analytical estimates
+with the full FDM fit at comparable pressure and stress rather than using
+them as automatic certification values. Tail and full-window RMSE values
+refer to different intervals and are not directly comparable.
+
+The analytical methods, warnings, fit windows, constant outlet, pore
+storage ratio and parameters are exported and saved separately.
